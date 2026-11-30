@@ -14,3 +14,6 @@ Release/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# IDE 个人配置
+.settings/

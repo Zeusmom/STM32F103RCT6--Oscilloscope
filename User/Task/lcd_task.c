@@ -4,96 +4,56 @@
 #include "main.h"
 #include "lcd.h"
 #include "lcd_task.h"
+#include "GUI/gui_common.h"
+#include "GUI/gui_dmm.h"
+#include "dmm_task.h"
 
 #define LCD_TASK_STACK_WORDS    384u
-#define LCD_TASK_PRIORITY       1u
+#define LCD_TASK_PRIORITY         1u
+#define LCD_MAILBOX_WAIT_MS      50u
 
-#define DEMO_BG         0x0841u                  /* 深蓝黑，接近示波器背景 */
-#define DEMO_TRACK      0x2104u
-
-#define DEMO_CURSOR_X0  12u
-#define DEMO_CURSOR_Y   218u
-#define DEMO_CURSOR_STEP 12u
-#define DEMO_CURSOR_NUM 24u
-
-static const uint16_t s_bars[8] =
+/* 静态层：上电或切页时画一次 */
+static void ui_repaint(void)
 {
-  LCD_WHITE, LCD_YELLOW, LCD_CYAN, LCD_GREEN,
-  LCD_MAGENTA, LCD_RED, LCD_BLUE, LCD_BLACK
-};
-
-static void lcd_draw_demo(void)
-{
-  uint16_t i;
-  uint16_t x;
-  uint16_t y;
-
-  LCD_Clear(DEMO_BG);
+  LCD_FillRectUp(0u, 0u, LCD_WIDTH, LCD_HEIGHT, GUI_BG);
 
   /* 顶栏 */
-  LCD_FillRect(0u, 0u, LCD_WIDTH, 20u, LCD_BLUE);
-  LCD_DrawString(6u, 1u, "ST7789 320x240  SPI1 18MHz", LCD_WHITE, LCD_BLUE);
+  LCD_FillRectUp(0u, 218u, LCD_WIDTH, 22u, GUI_PANEL);
+  LCD_DrawStringUp(6u, 221u, "DMM", GUI_TEXT, GUI_PANEL);
 
-  /* 彩条 */
-  for (i = 0u; i < 8u; i++)
-  {
-    LCD_FillRect((uint16_t)(8u + i * 38u), 26u, 36u, 56u, s_bars[i]);
-  }
+  /* 左侧绘制区：x 8~219，y 34~201 */
+  LCD_DrawRectUp(8u, 34u, 212u, 168u, GUI_FRAME);
 
-  /* 网格（模拟示波器刻度） */
-  LCD_DrawRect(8u, 90u, 304u, 112u, LCD_DARKGRAY);
-  for (x = 46u; x < 312u; x = (uint16_t)(x + 38u))
-  {
-    LCD_DrawVLine(x, 90u, 112u, LCD_DARKGRAY);
-  }
-  for (y = 112u; y < 202u; y = (uint16_t)(y + 22u))
-  {
-    LCD_DrawHLine(8u, y, 304u, LCD_DARKGRAY);
-  }
+  /* x = 224 起是右侧按键列（x 228~314），这里只画一条分隔线 */
+  LCD_DrawVLineUp(224u, 30u, 176u, GUI_FRAME);
 
-  /* 三角波，演示波形绘制 */
-  for (x = 12u; x < 308u; x = (uint16_t)(x + 2u))
-  {
-    int16_t d = (int16_t)(((x / 8u) % 8u)) - 4;
-    int16_t wy = (int16_t)(146 + d * 8);
-    LCD_DrawVLine(x, (uint16_t)wy, 2u, LCD_CYAN);
-  }
-
-  /* 底部滚动条，演示局部刷新 */
-  LCD_FillRect(8u, 210u, 304u, 24u, DEMO_TRACK);
+  /* 底栏左侧的 DMM 标签 */
+  Dmm_Repaint();
 }
 
 void LcdTask(void *pvParameters)
 {
-  TickType_t last_wake;
-  uint16_t pos = 0u;
-  uint16_t old_x;
-  uint16_t new_x;
+  dmm_msg_t msg;
+  uint32_t last_seq = 0u;
 
   (void)pvParameters;
 
   LCD_Init();
   LCD_Backlight(true);
 
-  lcd_draw_demo();
-
-  old_x = DEMO_CURSOR_X0;
-  LCD_FillRect(old_x, DEMO_CURSOR_Y, 8u, 8u, LCD_CYAN);
-
-  last_wake = xTaskGetTickCount();
+  ui_repaint();
 
   for (;;)
   {
-    /* 只重绘光标原位置和新位置，不动静态界面 */
-    LCD_FillRect(old_x, DEMO_CURSOR_Y, 8u, 8u, DEMO_TRACK);
-
-    pos = (uint16_t)((pos + 1u) % DEMO_CURSOR_NUM);
-    new_x = (uint16_t)(DEMO_CURSOR_X0 + pos * DEMO_CURSOR_STEP);
-
-    LCD_FillRect(new_x, DEMO_CURSOR_Y, 8u, 8u, LCD_CYAN);
-    old_x = new_x;
-
-    vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(80));
+    /* 带超时的 peek：没有新数据也不会卡死 */
+    if (Dmm_Peek(&msg, pdMS_TO_TICKS(LCD_MAILBOX_WAIT_MS)) == pdPASS)
+    {
+      if (msg.seq != last_seq)
+      {
+        last_seq = msg.seq;
+        Dmm_Update(msg.value, msg.range_idx, msg.valid);
+      }
+    }
   }
 }
 

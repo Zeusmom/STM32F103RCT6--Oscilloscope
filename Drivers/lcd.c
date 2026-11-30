@@ -421,7 +421,7 @@ void LCD_Init(void)
   lcd_cmd_data(0xE0u, pgamma, sizeof(pgamma));
   lcd_cmd_data(0xE1u, ngamma, sizeof(ngamma));
 
-  lcd_cmd(0x21u);                        /* INVON，IPS 屏必须；颜色反了就去掉 */
+  lcd_cmd(0x21u);                        /* INVON：本屏需要反显，颜色按“反色发送”理解 */
   lcd_cmd(0x13u);                        /* NORON */
   lcd_cmd(0x29u);                        /* DISPON */
   vTaskDelay(pdMS_TO_TICKS(20));
