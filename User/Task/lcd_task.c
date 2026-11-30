@@ -6,6 +6,7 @@
 #include "lcd_task.h"
 #include "GUI/gui_common.h"
 #include "GUI/gui_dmm.h"
+#include "GUI/gui_ps.h"
 #include "dmm_task.h"
 
 #define LCD_TASK_STACK_WORDS    384u
@@ -29,6 +30,9 @@ static void ui_repaint(void)
 
   /* 底栏左侧的 DMM 标签 */
   Dmm_Repaint();
+
+  /* 顶栏右侧的稳压电源读数 */
+  Ps_Repaint();
 }
 
 void LcdTask(void *pvParameters)
@@ -52,6 +56,7 @@ void LcdTask(void *pvParameters)
       {
         last_seq = msg.seq;
         Dmm_Update(msg.value, msg.range_idx, msg.valid);
+        Ps_Update(msg.ps_mv, msg.ps_valid);
       }
     }
   }

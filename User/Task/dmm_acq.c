@@ -8,13 +8,21 @@
 #define DMM_ACQ_STACK_WORDS      256u
 #define DMM_ACQ_PRIORITY           3u
 
-#define DMM_DMA_LEN              128u
+#define DMM_DMA_LEN              384u   /* 128 次触发 × 3 通道；半缓冲 = 64 次触发 = 64 ms */
 #define DMM_HALF_LEN             (DMM_DMA_LEN / 2u)
+#define DMM_CH_PER_TRIG            3u   /* Rank1=IN9, Rank2=VREFINT, Rank3=IN8 */
 #define DMM_ADC_FULL_SCALE      4096u
+#define DMM_PS_DIVIDER            13u   /* 稳压电源采样分压比：(R66+R67)/R69 + 1 */
 #define DMM_SETTLE_HALVES          2u   /* 切档后丢弃 2 个半缓冲 = 128 ms */
 #define DMM_POLL_MS               20u   /* 拨码开关扫描周期 */
 #define DMM_DEBOUNCE_SAMPLES       2u   /* 连续 2 次一致才认，约 40 ms */
 #define DMM_RANGE_SETTLE_MS        5u   /* 模拟开关与 RC 建立时间 */
+
+/* VREFINT：F103 的出厂校准值地址与校准条件 */
+#define DMM_VREFINT_CAL_ADDR     ((const uint16_t *)0x1FFFF7BA)
+#define DMM_VREFINT_CAL_MV       3300   /* 校准条件：VDDA = 3.3 V */
+#define DMM_VREFINT_NOMINAL_MV   1200   /* 校准值无效时的标称值 */
+#define DMM_VDDA_DEFAULT_MV      3300
 
 /*
  * 前端模型（实测推导）：
@@ -24,11 +32,21 @@
  *   Vin = (V_adc - V_bias) * K
  *
  * 零点偏移随档位不同（高阻分压档受 ADC 输入漏电流影响更大），因此每档单独标定：
- *   1. DMM_VREF_MV：万用表实测板子 3V3 电压；
- *   2. zero_mv    ：输入短接到 GND 时，万用表实测 PB1 的电压（逐档）；
- *   3. divider    ：接已知电压后按显示值微调。
+ *   1. zero_mv    ：输入短接到 GND 时，万用表实测 PB1 的电压（逐档）；
+ *   2. divider    ：接已知电压后按显示值微调。
+ *
+ * VDDA 补偿：
+ *   ADC1 规则组为 3 个 Rank —— Rank1 = IN9（DMM 信号），Rank2 = VREFINT（内部 1.2V 基准），
+ *   Rank3 = IN8（稳压电源输出电压，经 13:1 分压 + 跟随器）。
+ *   DMA 缓冲区按 [IN9, VREFINT, IN8, ...] 成组交错，dmm_process() 必须按 3 元组解析。
+ *   每半缓冲用 VREFINT 平均值反算真实 VDDA，替代固定 3.3V 参与换算：
+ *     VDDA = VREFINT_CAL_MV * CAL / raw_ref
+ *     Vin  = (raw_in - zero_raw) * VDDA / 4096 * K
+ *     Vps  = raw_in8 * VDDA / 4096 * 13
+ *   前端偏置视为比例型（由 3.3V 分压），其 ADC 码值不随 VDDA 变化，
+ *   所以 zero_raw 仍按标定时的 DMM_ZERO_CAL_MV 换算。
  */
-#define DMM_VREF_MV              3300
+#define DMM_ZERO_CAL_MV          3300   /* zero_mv 标定时的 VDDA */
 
 #define DMM_EVT_HALF   (1u << 0)
 #define DMM_EVT_FULL   (1u << 1)
@@ -70,6 +88,7 @@ static TaskHandle_t s_acq_task = NULL;
 static volatile uint8_t s_cur_range = (uint8_t)DMM_RANGE_1K;
 static volatile uint8_t s_settle;
 static volatile uint8_t s_running;
+static volatile int32_t s_vdda_mv = DMM_VDDA_DEFAULT_MV;   /* 最近一次反算的 VDDA */
 
 /* 读拨码开关：哪一路为高就是哪一档，全低为 1k */
 dmm_range_t DmmAcq_ReadHardware(void)
@@ -128,16 +147,65 @@ static void dmm_apply_range(dmm_range_t range)
 }
 
 /*
- * 码值 → 输入电压（µV），已扣除前端偏置。
- *   V_adc = raw * VREF / 4096
- *   Vin   = (V_adc - V_bias) * K = (raw - zero_raw) * VREF / 4096 * K
+ * 用 VREFINT 平均值反算真实 VDDA（mV）。
+ * raw_ref 异常（越界）时回退固定 3.3V，避免除零与明显错值。
  */
-static int32_t dmm_convert(uint32_t raw, dmm_range_t range)
+static int32_t dmm_vdda_mv(uint32_t raw_ref)
+{
+  uint16_t cal = *DMM_VREFINT_CAL_ADDR;
+
+  if ((raw_ref < 100u) || (raw_ref > 4000u))
+  {
+    return DMM_VDDA_DEFAULT_MV;
+  }
+
+  if ((cal == 0u) || (cal == 0xFFFFu))
+  {
+    return ((int32_t)DMM_VREFINT_NOMINAL_MV * (int32_t)DMM_ADC_FULL_SCALE) / (int32_t)raw_ref;
+  }
+
+  return ((int32_t)DMM_VREFINT_CAL_MV * (int32_t)cal) / (int32_t)raw_ref;
+}
+
+/*
+ * 稳压电源输出电压（mV）。
+ * 用比值法直接消掉 VDDA：Pwr 与 VREFINT 在同一触发组内同时采样，
+ *   Vout = raw_ps / raw_ref × VREFINT × 13
+ * 比“先算 VDDA 再乘”少一次整数截断，且对 3.3V 轨的漂移完全免疫。
+ */
+static int32_t dmm_ps_mv(uint32_t raw_ps, uint32_t raw_ref)
+{
+  uint16_t cal = *DMM_VREFINT_CAL_ADDR;
+
+  if ((raw_ref < 100u) || (raw_ref > 4000u))
+  {
+    return 0;
+  }
+
+  if ((cal == 0u) || (cal == 0xFFFFu))
+  {
+    /* 无出厂校准：按标称 1.2V 的比值换算 */
+    return (int32_t)(((int64_t)raw_ps * (int64_t)DMM_VREFINT_NOMINAL_MV *
+                      (int64_t)DMM_PS_DIVIDER) / (int64_t)raw_ref);
+  }
+
+  /* 出厂校准：Vout = 13 × 3300mV × CAL / raw_ref × raw_ps / 4096 */
+  return (int32_t)(((int64_t)DMM_PS_DIVIDER * (int64_t)DMM_VREFINT_CAL_MV * (int64_t)cal *
+                    (int64_t)raw_ps) /
+                   ((int64_t)DMM_ADC_FULL_SCALE * (int64_t)raw_ref));
+}
+
+/*
+ * 码值 → 输入电压（µV），已扣除前端偏置并使用实测 VDDA。
+ *   V_adc = raw * VDDA / 4096
+ *   Vin   = (V_adc - V_bias) * K = (raw - zero_raw) * VDDA / 4096 * K
+ */
+static int32_t dmm_convert(uint32_t raw, dmm_range_t range, int32_t vdda_mv)
 {
   const dmm_range_cfg_t *cfg = &s_ranges[range];
-  int32_t zero_raw = (cfg->zero_mv * (int32_t)DMM_ADC_FULL_SCALE) / (int32_t)DMM_VREF_MV;
+  int32_t zero_raw = (cfg->zero_mv * (int32_t)DMM_ADC_FULL_SCALE) / (int32_t)DMM_ZERO_CAL_MV;
   int64_t d = (int64_t)raw - (int64_t)zero_raw;
-  int64_t uv = (d * (int64_t)DMM_VREF_MV * 1000) / (int64_t)DMM_ADC_FULL_SCALE;
+  int64_t uv = (d * (int64_t)vdda_mv * 1000) / (int64_t)DMM_ADC_FULL_SCALE;
 
   if (cfg->is_voltage != 0u)
   {
@@ -170,20 +238,31 @@ static int32_t dmm_convert(uint32_t raw, dmm_range_t range)
 static void dmm_process(const uint16_t *buf, uint32_t len)
 {
   uint32_t i;
-  uint32_t sum = 0u;
-  uint32_t raw;
+  uint32_t n = len / DMM_CH_PER_TRIG;
+  uint32_t sum_in = 0u;
+  uint32_t sum_ref = 0u;
+  uint32_t sum_ps = 0u;
+  uint32_t raw_in;
+  uint32_t raw_ref;
+  uint32_t raw_ps;
+  int32_t vdda_mv;
   dmm_msg_t m;
 
-  if (len == 0u)
+  if (n == 0u)
   {
     return;
   }
 
-  for (i = 0u; i < len; i++)
+  /* DMA 数据按触发成组交错：[IN9, VREFINT, IN8] */
+  for (i = 0u; i < n; i++)
   {
-    sum += buf[i];
+    sum_in  += buf[3u * i];
+    sum_ref += buf[3u * i + 1u];
+    sum_ps  += buf[3u * i + 2u];
   }
-  raw = sum / len;
+  raw_in  = sum_in / n;
+  raw_ref = sum_ref / n;
+  raw_ps  = sum_ps / n;
 
   if (s_settle > 0u)
   {
@@ -191,11 +270,15 @@ static void dmm_process(const uint16_t *buf, uint32_t len)
     return;
   }
 
-  m.value = dmm_convert(raw, (dmm_range_t)s_cur_range);
+  vdda_mv = dmm_vdda_mv(raw_ref);
+  s_vdda_mv = vdda_mv;
+
+  m.value = dmm_convert(raw_in, (dmm_range_t)s_cur_range, vdda_mv);
+  m.ps_mv = dmm_ps_mv(raw_ps, raw_ref);
   m.range_idx = s_cur_range;
   m.valid = s_running;
-  m.reserved[0] = 0u;
-  m.reserved[1] = 0u;
+  m.ps_valid = s_running;
+  m.reserved = 0u;
   (void)Dmm_Post(&m);
 }
 
@@ -285,6 +368,11 @@ void DmmAcq_Start(void)
 dmm_range_t DmmAcq_CurrentRange(void)
 {
   return (dmm_range_t)s_cur_range;
+}
+
+int32_t DmmAcq_GetVddaMv(void)
+{
+  return s_vdda_mv;
 }
 
 /* DMA 半满：缓冲区前半是完整数据 */

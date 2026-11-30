@@ -23,9 +23,11 @@ typedef struct
 {
   uint32_t seq;          /* 递增序号，用于判断是否为新数据 */
   int32_t  value;        /* 电压档：微伏；电阻档：欧姆 */
+  int32_t  ps_mv;        /* 稳压电源输出电压（mV） */
   uint8_t  range_idx;    /* dmm_range_t */
-  uint8_t  valid;        /* 0 = 数据无效 */
-  uint8_t  reserved[2];
+  uint8_t  valid;        /* 0 = DMM 数据无效 */
+  uint8_t  ps_valid;     /* 0 = 稳压电源数据无效 */
+  uint8_t  reserved;
 } dmm_msg_t;
 
 /* 创建邮箱（调度器启动前调用一次） */

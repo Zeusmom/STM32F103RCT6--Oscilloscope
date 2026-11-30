@@ -26,19 +26,22 @@ static const char *const s_prefix[DMM_RANGE_COUNT] =
 {
   "DMM-50V:",
   "DMM-10V:",
-  "DMM -- 2V:",
-  "DMM -- 1k:",
+  "DMM-2V:",
+  "DMM-1k:",
   "DMM-10k:",
-  "DMM100k:",
-  "DMM -- 1M:",
+  "DMM-100k:",
+  "DMM-1M:",
 };
 
 static uint8_t s_drawn_range = 0xFFu;
 
-/* value：电压档为微伏，电阻档为欧姆 */
+/*
+ * value：电压档为微伏，电阻档为欧姆
+ * 电压小于 1V 时改用 mV 显示（1 位小数，分辨率 0.1mV），避免出现 0.0152V 这类读法
+ */
 static void dmm_format(char *buf, size_t len, int32_t value, uint8_t range, uint8_t valid)
 {
-  int32_t a;
+  uint32_t a;
   const char *sign = "";
 
   if (valid == 0u)
@@ -47,45 +50,47 @@ static void dmm_format(char *buf, size_t len, int32_t value, uint8_t range, uint
     return;
   }
 
-  a = (value < 0) ? -value : value;
+  a = (uint32_t)((value < 0) ? -value : value);
   if (value < 0)
   {
     sign = "-";
   }
 
-  switch (range)
+  if (range <= 2u)   /* 电压档 */
   {
-    case 0u:   /* 50V 档，2 位小数 */
-      (void)snprintf(buf, len, "%s%ld.%02ldV", sign,
-                     (long)(a / 1000000), (long)((a % 1000000) / 10000));
-      break;
+    if (a < 1000000u)
+    {
+      /* < 1V：mV，1 位小数 */
+      (void)snprintf(buf, len, "%s%lu.%lumV", sign,
+                     (unsigned long)(a / 1000u), (unsigned long)((a % 1000u) / 100u));
+    }
+    else
+    {
+      /* >= 1V：保持原档位的小数位（50V 2 位 / 10V 3 位 / 2V 4 位） */
+      uint8_t dec = (range == 0u) ? 2u : ((range == 1u) ? 3u : 4u);
+      uint32_t div = (dec == 2u) ? 10000u : ((dec == 3u) ? 1000u : 100u);
 
-    case 1u:   /* 10V 档，3 位小数 */
-      (void)snprintf(buf, len, "%s%ld.%03ldV", sign,
-                     (long)(a / 1000000), (long)((a % 1000000) / 1000));
-      break;
+      (void)snprintf(buf, len, "%s%lu.%0*luV", sign,
+                     (unsigned long)(a / 1000000u), (int)dec,
+                     (unsigned long)((a % 1000000u) / div));
+    }
+    return;
+  }
 
-    case 2u:   /* 2V 档，4 位小数 */
-      (void)snprintf(buf, len, "%s%ld.%04ldV", sign,
-                     (long)(a / 1000000), (long)((a % 1000000) / 100));
-      break;
-
-    default:   /* 电阻档，单位 Ω，自适应 k/M */
-      if (a >= 1000000)
-      {
-        (void)snprintf(buf, len, "%lu.%03luMR",
-                       (unsigned long)(a / 1000000), (unsigned long)((a % 1000000) / 1000));
-      }
-      else if (a >= 1000)
-      {
-        (void)snprintf(buf, len, "%lu.%03lukR",
-                       (unsigned long)(a / 1000), (unsigned long)(a % 1000));
-      }
-      else
-      {
-        (void)snprintf(buf, len, "%luR", (unsigned long)a);
-      }
-      break;
+  /* 电阻档：单位 Ω，自适应 k/M */
+  if (a >= 1000000u)
+  {
+    (void)snprintf(buf, len, "%lu.%03luMR",
+                   (unsigned long)(a / 1000000u), (unsigned long)((a % 1000000u) / 1000u));
+  }
+  else if (a >= 1000u)
+  {
+    (void)snprintf(buf, len, "%lu.%03lukR",
+                   (unsigned long)(a / 1000u), (unsigned long)(a % 1000u));
+  }
+  else
+  {
+    (void)snprintf(buf, len, "%luR", (unsigned long)a);
   }
 }
 
