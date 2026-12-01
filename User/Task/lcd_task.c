@@ -65,8 +65,7 @@ void LcdTask(void *pvParameters)
 
     if ((bits & GUI_EVT_WAVE) != 0u)
     {
-      GuiScope_DrawWave();
-      GuiScope_DrawMeasure();
+      GuiScope_DrawWave();   /* Vpp/触发状态已在行缓冲内叠加 */
     }
 
     if ((bits & GUI_EVT_DMM) != 0u)

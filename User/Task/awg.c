@@ -18,24 +18,57 @@
 extern DAC_HandleTypeDef hdac;
 extern TIM_HandleTypeDef htim5;
 
-#define AWG_TIM_CLK_HZ   1000000u    /* TIM5: 72MHz / (71 + 1) */
+#define AWG_TIM_CLK_HZ  72000000u   /* TIM5 计数时钟（APB1 定时器时钟），PSC 运行时算 */
 #define AWG_OFF_CODE        1241u    /* 1.0V DAC -> 0V 输出 */
 
 #define AWG_MAX_SIN        5000u
 #define AWG_MAX_TRI       10000u
 #define AWG_MAX_SQR       50000u
 
-/* 正弦 16 点：1241 ± 1120（约 ±0.9V DAC，输出约 ±1.8V） */
-static const uint16_t s_sin16[16] =
+/*
+ * 正弦 128 点：1241 ± 1069（约 ±0.86V DAC，输出约 ±1.7V）。
+ * 旧版只有 16 点，每个点保持一个采样周期，示波器拉近时能看到明显台阶；
+ * 128 点后 1kHz 正弦每级仅 7.8µs，正常时基下已经看不出阶梯。
+ */
+static const uint16_t s_sin128[128] =
 {
-  1241u, 1669u, 2041u, 2231u, 2310u, 2231u, 2041u, 1669u,
-  1241u,  813u,  441u,  251u,  172u,  251u,  441u,  813u
+  1241u, 1293u, 1346u, 1398u, 1450u, 1501u, 1551u, 1601u,
+  1650u, 1698u, 1745u, 1791u, 1835u, 1878u, 1919u, 1959u,
+  1997u, 2033u, 2067u, 2100u, 2130u, 2158u, 2184u, 2207u,
+  2229u, 2248u, 2264u, 2278u, 2289u, 2298u, 2305u, 2309u,
+  2310u, 2309u, 2305u, 2298u, 2289u, 2278u, 2264u, 2248u,
+  2229u, 2207u, 2184u, 2158u, 2130u, 2100u, 2067u, 2033u,
+  1997u, 1959u, 1919u, 1878u, 1835u, 1791u, 1745u, 1698u,
+  1650u, 1601u, 1551u, 1501u, 1450u, 1398u, 1346u, 1293u,
+  1241u, 1189u, 1136u, 1084u, 1032u,  981u,  931u,  881u,
+   832u,  784u,  737u,  691u,  647u,  604u,  563u,  523u,
+   485u,  449u,  415u,  382u,  352u,  324u,  298u,  275u,
+   253u,  234u,  218u,  204u,  193u,  184u,  177u,  173u,
+   172u,  173u,  177u,  184u,  193u,  204u,  218u,  234u,
+   253u,  275u,  298u,  324u,  352u,  382u,  415u,  449u,
+   485u,  523u,  563u,  604u,  647u,  691u,  737u,  784u,
+   832u,  881u,  931u,  981u, 1032u, 1084u, 1136u, 1189u
 };
 
-/* 三角 8 点：0 ~ 2482 对称 */
-static const uint16_t s_tri8[8] =
+/* 三角 128 点：0 ~ 2482 对称，每级 1/64 满量程（旧的 8 点每级 1/4，台阶很明显） */
+static const uint16_t s_tri128[128] =
 {
-     0u,  620u, 1241u, 1861u, 2482u, 1861u, 1241u, 620u
+      0u,   39u,   78u,  116u,  155u,  194u,  233u,  271u,
+    310u,  349u,  388u,  427u,  465u,  504u,  543u,  582u,
+    620u,  659u,  698u,  737u,  776u,  814u,  853u,  892u,
+    931u,  970u, 1008u, 1047u, 1086u, 1125u, 1163u, 1202u,
+   1241u, 1280u, 1319u, 1357u, 1396u, 1435u, 1474u, 1512u,
+   1551u, 1590u, 1629u, 1668u, 1706u, 1745u, 1784u, 1823u,
+   1862u, 1900u, 1939u, 1978u, 2017u, 2055u, 2094u, 2133u,
+   2172u, 2211u, 2249u, 2288u, 2327u, 2366u, 2404u, 2443u,
+   2482u, 2443u, 2404u, 2366u, 2327u, 2288u, 2249u, 2211u,
+   2172u, 2133u, 2094u, 2055u, 2017u, 1978u, 1939u, 1900u,
+   1862u, 1823u, 1784u, 1745u, 1706u, 1668u, 1629u, 1590u,
+   1551u, 1512u, 1474u, 1435u, 1396u, 1357u, 1319u, 1280u,
+   1241u, 1202u, 1163u, 1125u, 1086u, 1047u, 1008u,  970u,
+    931u,  892u,  853u,  814u,  776u,  737u,  698u,  659u,
+    620u,  582u,  543u,  504u,  465u,  427u,  388u,  349u,
+    310u,  271u,  233u,  194u,  155u,  116u,   78u,   39u
 };
 
 /* 方波 2 点：±2V */
@@ -57,11 +90,12 @@ static uint32_t awg_max_freq(uint8_t wave)
   }
 }
 
-/* 按“频率 × 点数”反算 TIM5 的 ARR（PSC 固定 71） */
+/* 按“频率 × 点数”反算 TIM5 的 PSC/ARR（72MHz 计数，低频率时自动加分频） */
 static void awg_timer_set(uint32_t freq, uint32_t points)
 {
   uint64_t need;
   uint64_t cnt;
+  uint32_t psc = 0u;
   uint32_t arr;
 
   if ((freq == 0u) || (points == 0u))
@@ -75,19 +109,30 @@ static void awg_timer_set(uint32_t freq, uint32_t points)
     need = (uint64_t)AWG_TIM_CLK_HZ;
   }
 
+  /* 每个点对应的 72MHz 计数 */
   cnt = (uint64_t)AWG_TIM_CLK_HZ / need;
   if (cnt < 2ull)
   {
     cnt = 2ull;
   }
 
-  arr = (uint32_t)cnt - 1u;
-  if (arr > 65535u)
+  while ((cnt / (uint64_t)(psc + 1u)) > 65536ull)
   {
-    arr = 65535u;
+    psc++;
   }
 
-  TIM5->ARR = (uint16_t)arr;
+  arr = (uint32_t)(cnt / (uint64_t)(psc + 1u));
+  if (arr < 2u)
+  {
+    arr = 2u;
+  }
+  if (arr > 65536u)
+  {
+    arr = 65536u;
+  }
+
+  TIM5->PSC = (uint16_t)psc;
+  TIM5->ARR = (uint16_t)(arr - 1u);
   TIM5->EGR = TIM_EGR_UG;
 }
 
@@ -180,12 +225,12 @@ void Awg_SetWave(uint8_t wave)
   switch (wave)
   {
     case 1u:
-      s_tab = s_sin16;
-      s_len = (uint16_t)(sizeof(s_sin16) / sizeof(s_sin16[0]));
+      s_tab = s_sin128;
+      s_len = (uint16_t)(sizeof(s_sin128) / sizeof(s_sin128[0]));
       break;
     case 2u:
-      s_tab = s_tri8;
-      s_len = (uint16_t)(sizeof(s_tri8) / sizeof(s_tri8[0]));
+      s_tab = s_tri128;
+      s_len = (uint16_t)(sizeof(s_tri128) / sizeof(s_tri128[0]));
       break;
     default:
       s_tab = s_sqr2;

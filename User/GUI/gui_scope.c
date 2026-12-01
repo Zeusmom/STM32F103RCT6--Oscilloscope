@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "lcd.h"
+#include "lcd_font.h"
 #include "GUI/gui_common.h"
 #include "GUI/gui_ctrl.h"
 #include "GUI/gui_dmm.h"
@@ -695,6 +696,81 @@ static uint16_t wave_cell_color(uint16_t x, uint16_t rel)
   return GUI_PANEL;
 }
 
+/* ---- 画布内读数（Vpp + 触发状态）：直接叠进行缓冲，背景透明 ---- */
+#define SC_MEAS_TX   6u                                  /* 相对画布左边界 */
+#define SC_MEAS_TY   (SC_WAVE_Y + GUI_WAVE_H - 18u)      /* 文字底边（Up 坐标） */
+
+static char    s_meas[20];
+static uint8_t s_meas_len;
+
+/* 按当前帧生成读数文字；不再单独往屏幕写，避免擦掉波形顶部 */
+static void scope_measure_text(void)
+{
+  char vb[10];
+  char buf[20];
+  int32_t vpp_mv;
+
+  if (s_frame.valid == 0u)
+  {
+    (void)snprintf(buf, sizeof(buf), "WAIT");
+  }
+  else
+  {
+    /* 前端增益 0.5：输入 mV = 2 × (code × VDDA / 4095) */
+    vpp_mv = (2 * (int32_t)s_frame.vpp_code * (int32_t)ScopeAcq_VddaMv()) / 4095;
+    fmt_volt_mv(vpp_mv, vb, sizeof(vb));
+    (void)snprintf(buf, sizeof(buf), "Vpp:%s", vb);
+  }
+
+  /* T = 本帧按 PA3 触发沿对齐，A = Auto 强制采集（相位随机，会左右跳） */
+  (void)snprintf(s_meas, sizeof(s_meas), "%c %s",
+                 ((s_frame.valid != 0u) && (s_frame.triggered != 0u)) ? 'T' : 'A',
+                 buf);
+  s_meas_len = (uint8_t)strlen(s_meas);
+}
+
+/*
+ * 只画字形像素、背景保持原样：读数不再需要清底，
+ * 波形（尤其方波顶部）也不会被整条色带擦掉。
+ */
+static void wave_overlay_text(uint16_t *line, uint16_t rel)
+{
+  uint16_t up_y = (uint16_t)(SC_WAVE_Y + rel);
+  uint16_t i;
+  uint8_t row;
+
+  if ((s_meas_len == 0u) || (up_y < SC_MEAS_TY) ||
+      (up_y > (uint16_t)(SC_MEAS_TY + LCD_FONT_HEIGHT - 1u)))
+  {
+    return;
+  }
+
+  row = (uint8_t)((uint16_t)(SC_MEAS_TY + LCD_FONT_HEIGHT - 1u) - up_y);
+
+  for (i = 0u; i < s_meas_len; i++)
+  {
+    uint8_t ch = (uint8_t)s_meas[i];
+    uint8_t bits;
+    uint8_t col;
+    uint16_t base = (uint16_t)(SC_MEAS_TX + i * 8u);
+
+    if ((ch < LCD_FONT_FIRST) || (ch > LCD_FONT_LAST))
+    {
+      continue;
+    }
+
+    bits = lcd_font8x16[ch - LCD_FONT_FIRST][row];
+    for (col = 0u; col < 8u; col++)
+    {
+      if (((bits & (uint8_t)(0x80u >> col)) != 0u) &&
+          ((uint16_t)(base + col) < GUI_WAVE_W))
+      {
+        line[base + col] = GUI_TEXT;
+      }
+    }
+  }
+}
+
 void GuiScope_DrawWave(void)
 {
   const gui_state_t *s = GuiCtrl_State();
@@ -705,6 +781,8 @@ void GuiScope_DrawWave(void)
   uint16_t x;
   uint16_t rel;
   uint16_t sum;
+
+  scope_measure_text();   /* 本帧读数文字，稍后直接叠进行缓冲 */
 
   if (have != 0u)
   {
@@ -721,6 +799,22 @@ void GuiScope_DrawWave(void)
       }
       row_lo[x] = lo;
       row_hi[x] = hi;
+    }
+
+    /*
+     * 相邻列补竖线：把本列延伸到上一列最近的端点。
+     * 否则斜率较大时列与列之间会出现缺口，看起来像波形断裂/撕裂。
+     */
+    for (x = 1u; x < GUI_WAVE_W; x++)
+    {
+      if (row_lo[x] > row_hi[x - 1u])
+      {
+        row_lo[x] = row_hi[x - 1u];
+      }
+      if (row_hi[x] < row_lo[x - 1u])
+      {
+        row_hi[x] = row_lo[x - 1u];
+      }
     }
   }
 
@@ -756,7 +850,13 @@ void GuiScope_DrawWave(void)
       }
 
       line[x] = c;
-      sum = (uint16_t)(sum + c);
+    }
+
+    wave_overlay_text(line, rel);
+
+    for (x = 0u; x < GUI_WAVE_W; x++)
+    {
+      sum = (uint16_t)(sum + line[x]);
     }
 
     if ((s_row_valid[rel] == 0u) || (s_row_sum[rel] != sum))
@@ -770,36 +870,3 @@ void GuiScope_DrawWave(void)
   }
 }
 
-void GuiScope_DrawMeasure(void)
-{
-  char vb[10];
-  char buf[24];
-  uint16_t w;
-  int32_t vpp_mv;
-
-  if (s_frame.valid == 0u)
-  {
-    (void)snprintf(buf, sizeof(buf), "WAIT");
-  }
-  else
-  {
-    /* 前端增益 0.5：输入 mV = 2 × (code × VDDA / 4095) */
-    vpp_mv = (2 * (int32_t)s_frame.vpp_code * (int32_t)ScopeAcq_VddaMv()) / 4095;
-    fmt_volt_mv(vpp_mv, vb, sizeof(vb));
-    (void)snprintf(buf, sizeof(buf), "Vpp:%s", vb);
-  }
-
-  w = (uint16_t)(strlen(buf) * GUI_CHAR_W);
-  if (w > (GUI_WAVE_W - 8u))
-  {
-    w = GUI_WAVE_W - 8u;
-  }
-
-  /* 画布左上角叠加，底色与画布一致 */
-  LCD_FillRectUp((uint16_t)(SC_WAVE_X + 4u),
-                 (uint16_t)(SC_WAVE_Y + GUI_WAVE_H - 18u),
-                 (uint16_t)(w + 4u), GUI_CHAR_H, GUI_PANEL);
-  LCD_DrawStringUp((uint16_t)(SC_WAVE_X + 6u),
-                   (uint16_t)(SC_WAVE_Y + GUI_WAVE_H - 18u),
-                   buf, GUI_TEXT, GUI_PANEL);
-}

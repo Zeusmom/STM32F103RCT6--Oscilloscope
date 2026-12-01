@@ -128,10 +128,19 @@ static void scope_capture(uint8_t triggered)
     return;
   }
 
+  /*
+   * 帧与帧之间 TIM3 不跑，触发沿到来时才从 0 开始计数。
+   * 这样每帧第一个采样点与触发沿的时间差固定（= 1 个采样周期），
+   * 不会因为“ADC 自由运行 + 随机等到下一个 EOC”造成相位抖动。
+   */
+  (void)HAL_TIM_Base_Stop(&htim3);
+  TIM3->CNT = 0u;
+
   if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)s_buf, s_points) == HAL_OK)
   {
     s_busy = 1u;
     s_triggered = triggered;
+    (void)HAL_TIM_Base_Start(&htim3);
   }
 }
 
@@ -162,56 +171,87 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
   scope_capture(1u);
 }
 
-/* 1024 点 → 216 列 min/max，并统计整帧峰峰值 */
+/* 一帧原始点 → 216 列的 min/max，并统计整帧峰峰值 */
 static void scope_build_frame(void)
 {
   uint32_t x;
-  uint32_t i;
   uint32_t n = s_points;
   uint16_t lo_all = 0xFFFFu;
   uint16_t hi_all = 0u;
 
-  for (x = 0u; x < SCOPE_COL_NUM; x++)
+  if (n < SCOPE_COL_NUM)
   {
-    uint32_t i0 = (x * n) / SCOPE_COL_NUM;
-    uint32_t i1 = ((x + 1u) * n) / SCOPE_COL_NUM;
-    uint16_t lo = 0xFFFFu;
-    uint16_t hi = 0u;
-
-    /* 点数少于列数时同一采样点会被多列共用 */
-    if (i1 <= i0)
+    /*
+     * 点数少于列数（快速时基）：相邻采样点之间线性插值。
+     * 旧做法是每个采样点直接占满多列，画出来就是一级一级的台阶。
+     */
+    for (x = 0u; x < SCOPE_COL_NUM; x++)
     {
-      i1 = i0 + 1u;
-    }
-    if (i1 > n)
-    {
-      i1 = n;
-    }
+      uint32_t pos = ((uint32_t)x * (n - 1u) * 256u) / (SCOPE_COL_NUM - 1u);
+      uint32_t i0 = pos >> 8;
+      uint32_t frac = pos & 0xFFu;
+      uint32_t i1 = (i0 + 1u < n) ? (i0 + 1u) : i0;
+      uint16_t v = (uint16_t)((((uint32_t)s_buf[i0] * (256u - frac)) +
+                               ((uint32_t)s_buf[i1] * frac)) >> 8);
 
-    for (i = i0; i < i1; i++)
-    {
-      uint16_t v = s_buf[i];
+      s_frame.ymin[x] = v;
+      s_frame.ymax[x] = v;
 
-      if (v < lo)
+      if (v < lo_all)
       {
-        lo = v;
+        lo_all = v;
       }
-      if (v > hi)
+      if (v > hi_all)
       {
-        hi = v;
+        hi_all = v;
       }
     }
-
-    s_frame.ymin[x] = lo;
-    s_frame.ymax[x] = hi;
-
-    if (lo < lo_all)
+  }
+  else
+  {
+    /* 每列覆盖多个采样点：取 min/max 画包络 */
+    for (x = 0u; x < SCOPE_COL_NUM; x++)
     {
-      lo_all = lo;
-    }
-    if (hi > hi_all)
-    {
-      hi_all = hi;
+      uint32_t i0 = (x * n) / SCOPE_COL_NUM;
+      uint32_t i1 = ((x + 1u) * n) / SCOPE_COL_NUM;
+      uint16_t lo = 0xFFFFu;
+      uint16_t hi = 0u;
+      uint32_t i;
+
+      if (i1 <= i0)
+      {
+        i1 = i0 + 1u;
+      }
+      if (i1 > n)
+      {
+        i1 = n;
+      }
+
+      for (i = i0; i < i1; i++)
+      {
+        uint16_t v = s_buf[i];
+
+        if (v < lo)
+        {
+          lo = v;
+        }
+        if (v > hi)
+        {
+          hi = v;
+        }
+      }
+
+      s_frame.ymin[x] = lo;
+      s_frame.ymax[x] = hi;
+
+      if (lo < lo_all)
+      {
+        lo_all = lo;
+      }
+      if (hi > hi_all)
+      {
+        hi_all = hi;
+      }
     }
   }
 
@@ -272,7 +312,7 @@ void ScopeAcq_Start(void)
   s_last_frame_tick = HAL_GetTick();
   s_last_trig_tick = HAL_GetTick();
 
-  (void)HAL_TIM_Base_Start(&htim3);
+  /* TIM3 由 scope_capture() 在每次采集时启动，这里不提前开 */
 }
 
 void ScopeAcq_Stop(void)
@@ -307,6 +347,9 @@ uint8_t ScopeAcq_Poll(void)
 
   if (s_raw_ready != 0u)
   {
+    /* 本帧已满，先把触发源停下，避免帧之间继续转换 */
+    (void)HAL_TIM_Base_Stop(&htim3);
+
     taskENTER_CRITICAL();
     scope_build_frame();
     s_raw_ready = 0u;
