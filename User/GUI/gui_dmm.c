@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 
 #include "lcd.h"
 #include "GUI/gui_common.h"
@@ -7,20 +8,20 @@
 #define DMM_RANGE_COUNT   7u
 
 /*
- * 布局：放在底栏左侧。
- * 右侧 x 228~314 整列留给示波器操作按键，DMM 不占用按键区。
+ * 布局：底栏右侧（y 4..28 的整条底栏右半段）。
+ * 底栏在右侧面板列下方，不与 y 34 以上的面板区重叠。
  */
-#define DMM_BOX_X          6u
-#define DMM_BOX_Y          2u
-#define DMM_BOX_W        216u
-#define DMM_BOX_H         26u
-#define DMM_PREFIX_X      12u
-#define DMM_TEXT_Y         9u
-#define DMM_PREFIX_W     104u
-#define DMM_VALUE_X      116u
-#define DMM_VALUE_W      104u
-#define DMM_INNER_Y        3u
-#define DMM_INNER_H       24u
+#define DMM_BOX_X        120u
+#define DMM_BOX_Y          4u
+#define DMM_BOX_W        196u
+#define DMM_BOX_H         24u
+#define DMM_PREFIX_X     126u
+#define DMM_TEXT_Y         8u
+#define DMM_PREFIX_W      68u
+#define DMM_VALUE_X      196u
+#define DMM_VALUE_W      116u
+#define DMM_INNER_Y        5u
+#define DMM_INNER_H       22u
 
 static const char *const s_prefix[DMM_RANGE_COUNT] =
 {
@@ -34,6 +35,7 @@ static const char *const s_prefix[DMM_RANGE_COUNT] =
 };
 
 static uint8_t s_drawn_range = 0xFFu;
+static char s_last_value_str[16] = {0};   /* 上一次画到屏上的数值串，用于内容级去重 */
 
 /*
  * value：电压档为微伏，电阻档为欧姆
@@ -103,6 +105,7 @@ void Dmm_Repaint(void)
   LCD_DrawStringUp(DMM_VALUE_X, DMM_TEXT_Y, "--.----", GUI_TEXT, GUI_PANEL);
 
   s_drawn_range = 0xFFu;   /* 强制下一次更新重画前缀 */
+  s_last_value_str[0] = '\0';   /* 强制下一次更新重画数值 */
 }
 
 void Dmm_Update(int32_t value, uint8_t range_idx, uint8_t valid)
@@ -120,10 +123,18 @@ void Dmm_Update(int32_t value, uint8_t range_idx, uint8_t valid)
     LCD_FillRectUp(DMM_PREFIX_X, DMM_INNER_Y, DMM_PREFIX_W, DMM_INNER_H, GUI_PANEL);
     LCD_DrawStringUp(DMM_PREFIX_X, DMM_TEXT_Y, s_prefix[range_idx], GUI_TEXT_DIM, GUI_PANEL);
     s_drawn_range = range_idx;
+    s_last_value_str[0] = '\0';   /* 量程变了，单位/格式可能变，强制重画数值 */
   }
 
   dmm_format(buf, sizeof(buf), value, range_idx, valid);
 
+  /* 内容级去重：显示串与上一帧逐位相同就跳过，不发 SPI */
+  if (strcmp(buf, s_last_value_str) == 0)
+  {
+    return;
+  }
+
   LCD_FillRectUp(DMM_VALUE_X, DMM_INNER_Y, DMM_VALUE_W, DMM_INNER_H, GUI_PANEL);
   LCD_DrawStringUp(DMM_VALUE_X, DMM_TEXT_Y, buf, GUI_TEXT, GUI_PANEL);
+  (void)strcpy(s_last_value_str, buf);
 }

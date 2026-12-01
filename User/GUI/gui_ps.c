@@ -13,16 +13,17 @@
 #include "GUI/gui_common.h"
 #include "GUI/gui_ps.h"
 
-#define PS_PANEL_X      198u
-#define PS_PANEL_Y      218u
-#define PS_PANEL_W      120u
-#define PS_PANEL_H       22u
+/* 底栏左侧（与 DMM 标签同一行，y 4..28） */
+#define PS_PANEL_X       4u
+#define PS_PANEL_Y       4u
+#define PS_PANEL_W     112u
+#define PS_PANEL_H      24u
 
-#define PS_PREFIX_X     204u
-#define PS_TEXT_Y       221u    /* 字符格底边，占 221~236 */
+#define PS_PREFIX_X     10u
+#define PS_TEXT_Y        8u    /* 字符格底边，占 8~23 */
 
-#define PS_VALUE_X      240u
-#define PS_VALUE_W       74u
+#define PS_VALUE_X      46u
+#define PS_VALUE_W      66u
 
 static int32_t s_last_mv;
 static uint8_t s_last_valid = 0xFFu;
