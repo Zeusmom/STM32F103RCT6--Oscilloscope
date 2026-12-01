@@ -17,3 +17,6 @@ desktop.ini
 
 # IDE 个人配置
 .settings/
+
+# 学习板示例工程（含 43MB 构建产物，仅作参考）
+.trae/demo/

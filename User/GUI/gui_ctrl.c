@@ -5,6 +5,7 @@
 
 #include "main.h"
 #include "key.h"
+#include "scope_acq.h"
 #include "GUI/gui.h"
 #include "GUI/gui_ctrl.h"
 
@@ -58,6 +59,33 @@ static uint8_t step_clamp(uint8_t v, int8_t dir, uint8_t max_v)
   return (v > 0u) ? (uint8_t)(v - 1u) : v;
 }
 
+/* 各波形能输出的最高频率档位：Sin 5kHz、Triangle 10kHz、Square 50kHz */
+static uint8_t gen_freq_max_idx(uint8_t wave)
+{
+  switch (wave)
+  {
+    case 1u: return 11u;
+    case 2u: return 12u;
+    case 3u: return 14u;
+    default: return (uint8_t)(GEN_FREQ_CNT - 1u);
+  }
+}
+
+/* 运行模式变化后同步采样链路 */
+static void apply_run_mode(void)
+{
+  ScopeAcq_SetAuto((uint8_t)(s_st.run_mode == (uint8_t)GUI_RUN_AUTO));
+
+  if (s_st.run_mode == (uint8_t)GUI_RUN_STOP)
+  {
+    ScopeAcq_Stop();
+  }
+  else
+  {
+    ScopeAcq_Start();
+  }
+}
+
 /* 返回本次按键造成的重绘区域 */
 static uint32_t step_value(int8_t dir)
 {
@@ -65,14 +93,18 @@ static uint32_t step_value(int8_t dir)
   {
     case GUI_FOCUS_RUNMODE:
       s_st.run_mode = step_clamp(s_st.run_mode, dir, (uint8_t)(RUN_MODE_CNT - 1u));
+      apply_run_mode();
       return GUI_DMG_PANELS;
 
     case GUI_FOCUS_SCALE_X:
       s_st.time_div_idx = step_clamp(s_st.time_div_idx, dir, (uint8_t)(TIME_DIV_CNT - 1u));
+      ScopeAcq_SetTimebase(s_time_div_us[s_st.time_div_idx]);
+      GuiScope_WaveInvalidate();
       return GUI_DMG_ZOOM | GUI_DMG_LABELS;
 
     case GUI_FOCUS_SCALE_Y:
       s_st.volt_div_idx = step_clamp(s_st.volt_div_idx, dir, (uint8_t)(VOLT_DIV_CNT - 1u));
+      GuiScope_WaveInvalidate();
       return GUI_DMG_ZOOM | GUI_DMG_LABELS;
 
     case GUI_FOCUS_CUR_X1:
@@ -103,12 +135,18 @@ static uint32_t step_value(int8_t dir)
       {
         s_st.gen_wave = (uint8_t)((s_st.gen_wave + n - 1u) % n);
       }
+      /* 换波形后频率可能超出新波形上限，回退到上限档 */
+      if (s_st.gen_freq_idx > gen_freq_max_idx(s_st.gen_wave))
+      {
+        s_st.gen_freq_idx = gen_freq_max_idx(s_st.gen_wave);
+      }
       ScopeGen_Apply(s_st.gen_wave, s_gen_freq_hz[s_st.gen_freq_idx]);
       return GUI_DMG_PANELS;
     }
 
     case GUI_FOCUS_GEN_FREQ:
-      s_st.gen_freq_idx = step_clamp(s_st.gen_freq_idx, dir, (uint8_t)(GEN_FREQ_CNT - 1u));
+      s_st.gen_freq_idx = step_clamp(s_st.gen_freq_idx, dir,
+                                     gen_freq_max_idx(s_st.gen_wave));
       ScopeGen_Apply(s_st.gen_wave, s_gen_freq_hz[s_st.gen_freq_idx]);
       return GUI_DMG_PANELS;
 
@@ -130,6 +168,7 @@ static uint32_t apply_key(key_id_t key)
       else
       {
         s_st.run_mode = (uint8_t)((s_st.run_mode + 1u) % RUN_MODE_CNT);
+        apply_run_mode();
       }
       return GUI_DMG_PANELS;
 

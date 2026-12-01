@@ -32,4 +32,13 @@ void GuiScope_Repaint(void);
 /* 按 damage 位局部重绘 */
 void GuiScope_Update(uint32_t damage);
 
+/* 实时波形：取采样帧并按行推送到画布（LcdTask 上下文调用） */
+void GuiScope_DrawWave(void);
+
+/* 画布左上角的 Vpp 叠加读数 */
+void GuiScope_DrawMeasure(void);
+
+/* 作废行校验和，下一次 DrawWave 整幅重画（改档位/重绘后调用） */
+void GuiScope_WaveInvalidate(void);
+
 #endif /* GUI_SCOPE_H_ */

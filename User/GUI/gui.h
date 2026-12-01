@@ -16,13 +16,14 @@ typedef EventBits_t gui_evt_t;
 #define GUI_EVT_DMM       ((gui_evt_t)1u << 1)   /* DMM 数值 */
 #define GUI_EVT_PS        ((gui_evt_t)1u << 2)   /* 稳压电源数值 */
 #define GUI_EVT_KEY       ((gui_evt_t)1u << 3)   /* 有按键事件待处理 */
+#define GUI_EVT_WAVE      ((gui_evt_t)1u << 4)   /* 示波器波形刷新 */
 
 /* 预留位：后续按需启用，无需改框架
-#define GUI_EVT_WAVE      ((gui_evt_t)1u << 4)   示波器波形
 #define GUI_EVT_PAGE      ((gui_evt_t)1u << 5)   页面切换
 */
 
-#define GUI_EVT_ALL       (GUI_EVT_REPAINT | GUI_EVT_DMM | GUI_EVT_PS | GUI_EVT_KEY)
+#define GUI_EVT_ALL       (GUI_EVT_REPAINT | GUI_EVT_DMM | GUI_EVT_PS | \
+                           GUI_EVT_KEY | GUI_EVT_WAVE)
 
 /* 创建事件组（调度器启动前调用一次，幂等） */
 void GUI_Init(void);

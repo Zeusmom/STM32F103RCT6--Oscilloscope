@@ -20,6 +20,7 @@
 #include "GUI/gui_dmm.h"
 #include "GUI/gui_ps.h"
 #include "GUI/gui_scope.h"
+#include "scope_acq.h"
 
 /* ---- 波形画布 ---- */
 #define SC_WAVE_X       8u
@@ -382,6 +383,9 @@ static void update_cursors_x(void)
       wave_paint_column((uint16_t)(SC_WAVE_X + s_drawn_x[i]));
     }
   }
+
+  /* 局部擦除会覆盖波形，作废校验和让下一帧整幅重画 */
+  GuiScope_WaveInvalidate();
 }
 
 static void update_cursors_y(void)
@@ -400,6 +404,8 @@ static void update_cursors_y(void)
       wave_paint_row((uint16_t)(SC_WAVE_Y + s_drawn_y[i]));
     }
   }
+
+  GuiScope_WaveInvalidate();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -615,6 +621,7 @@ void GuiScope_Repaint(void)
   LCD_FillRectUp(0u, 0u, LCD_WIDTH, LCD_HEIGHT, GUI_BG);
 
   wave_canvas();
+  GuiScope_WaveInvalidate();
   cursor_labels();
   zoom_labels();
   panels_draw_frame();
@@ -623,4 +630,176 @@ void GuiScope_Repaint(void)
   /* 底栏两个读数标签 */
   Ps_Repaint();
   Dmm_Repaint();
+}
+
+/* -------------------------------------------------------------------------- */
+/* 实时波形                                                                   */
+/* -------------------------------------------------------------------------- */
+
+#define SC_TRACE_COLOR   GUI_OK
+
+/* 本帧数据与逐行校验和：内容相同就不重发 SPI */
+static scope_frame_t s_frame;
+static uint16_t s_row_sum[GUI_WAVE_H];
+static uint8_t  s_row_valid[GUI_WAVE_H];
+
+void GuiScope_WaveInvalidate(void)
+{
+  memset(s_row_valid, 0, sizeof(s_row_valid));
+}
+
+/* ADC 码值 -> 画布相对行（0 底边，144 顶边），中心行 = 72
+ * 前端标定：输入 mV = 2 × Vadc - 2500，Vadc = code × VDDA / 4095 */
+static int16_t code_to_row(uint16_t code)
+{
+  int32_t vdda = (int32_t)ScopeAcq_VddaMv();
+  int32_t volt = (int32_t)GuiCtrl_VoltDivMv();
+  int32_t mv;
+  int32_t row;
+
+  if (volt < 1)
+  {
+    volt = 1;
+  }
+
+  mv = (2 * (int32_t)code * vdda) / 4095 - 2500;
+  row = (int32_t)(GUI_WAVE_H / 2u) + (mv * (int32_t)(GUI_WAVE_H / 6u)) / volt;
+
+  if (row < 0)
+  {
+    row = 0;
+  }
+  if (row > (int32_t)(GUI_WAVE_H - 1u))
+  {
+    row = (int32_t)(GUI_WAVE_H - 1u);
+  }
+  return (int16_t)row;
+}
+
+/* 画布底色：边框、格线、中心十字 */
+static uint16_t wave_cell_color(uint16_t x, uint16_t rel)
+{
+  if ((rel == 0u) || (rel == (GUI_WAVE_H - 1u)) ||
+      (x == 0u) || (x == (GUI_WAVE_W - 1u)))
+  {
+    return GUI_FRAME;
+  }
+  if ((rel == (GUI_WAVE_H / 2u)) || (x == (GUI_WAVE_W / 2u)))
+  {
+    return GUI_TEXT_DIM;
+  }
+  if (((rel % SC_GRID_STEP) == 0u) || ((x % SC_GRID_STEP) == 0u))
+  {
+    return GUI_FRAME;
+  }
+  return GUI_PANEL;
+}
+
+void GuiScope_DrawWave(void)
+{
+  const gui_state_t *s = GuiCtrl_State();
+  static int16_t row_lo[SCOPE_COL_NUM];
+  static int16_t row_hi[SCOPE_COL_NUM];
+  uint16_t *line = LCD_GetLineBuffer();
+  uint8_t have = ScopeAcq_GetFrame(&s_frame);
+  uint16_t x;
+  uint16_t rel;
+  uint16_t sum;
+
+  if (have != 0u)
+  {
+    for (x = 0u; x < GUI_WAVE_W; x++)
+    {
+      int16_t lo = code_to_row(s_frame.ymin[x]);
+      int16_t hi = code_to_row(s_frame.ymax[x]);
+
+      if (lo > hi)
+      {
+        int16_t t = lo;
+        lo = hi;
+        hi = t;
+      }
+      row_lo[x] = lo;
+      row_hi[x] = hi;
+    }
+  }
+
+  for (rel = 0u; rel < GUI_WAVE_H; rel++)
+  {
+    sum = 0u;
+
+    for (x = 0u; x < GUI_WAVE_W; x++)
+    {
+      uint16_t c = wave_cell_color(x, rel);
+
+      if ((have != 0u) && (rel >= (uint16_t)row_lo[x]) && (rel <= (uint16_t)row_hi[x]))
+      {
+        c = SC_TRACE_COLOR;
+      }
+
+      /* 水平游标整行覆盖，竖直游标整列覆盖 */
+      if (rel == s->cur_y[0])
+      {
+        c = SC_CUR_COLOR0;
+      }
+      else if (rel == s->cur_y[1])
+      {
+        c = SC_CUR_COLOR1;
+      }
+      else if (x == s->cur_x[0])
+      {
+        c = SC_CUR_COLOR0;
+      }
+      else if (x == s->cur_x[1])
+      {
+        c = SC_CUR_COLOR1;
+      }
+
+      line[x] = c;
+      sum = (uint16_t)(sum + c);
+    }
+
+    if ((s_row_valid[rel] == 0u) || (s_row_sum[rel] != sum))
+    {
+      s_row_sum[rel] = sum;
+      s_row_valid[rel] = 1u;
+      LCD_PushLine(SC_WAVE_X,
+                   (uint16_t)(LCD_HEIGHT - 1u - (SC_WAVE_Y + rel)),
+                   GUI_WAVE_W);
+    }
+  }
+}
+
+void GuiScope_DrawMeasure(void)
+{
+  char vb[10];
+  char buf[24];
+  uint16_t w;
+  int32_t vpp_mv;
+
+  if (s_frame.valid == 0u)
+  {
+    (void)snprintf(buf, sizeof(buf), "WAIT");
+  }
+  else
+  {
+    /* 前端增益 0.5：输入 mV = 2 × (code × VDDA / 4095) */
+    vpp_mv = (2 * (int32_t)s_frame.vpp_code * (int32_t)ScopeAcq_VddaMv()) / 4095;
+    fmt_volt_mv(vpp_mv, vb, sizeof(vb));
+    (void)snprintf(buf, sizeof(buf), "Vpp:%s", vb);
+  }
+
+  w = (uint16_t)(strlen(buf) * GUI_CHAR_W);
+  if (w > (GUI_WAVE_W - 8u))
+  {
+    w = GUI_WAVE_W - 8u;
+  }
+
+  /* 画布左上角叠加，底色与画布一致 */
+  LCD_FillRectUp((uint16_t)(SC_WAVE_X + 4u),
+                 (uint16_t)(SC_WAVE_Y + GUI_WAVE_H - 18u),
+                 (uint16_t)(w + 4u), GUI_CHAR_H, GUI_PANEL);
+  LCD_DrawStringUp((uint16_t)(SC_WAVE_X + 6u),
+                   (uint16_t)(SC_WAVE_Y + GUI_WAVE_H - 18u),
+                   buf, GUI_TEXT, GUI_PANEL);
 }

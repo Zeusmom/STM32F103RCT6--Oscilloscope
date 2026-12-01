@@ -10,6 +10,9 @@
 #include "GUI/gui_ps.h"
 #include "GUI/gui_scope.h"
 #include "dmm_task.h"
+#include "scope_acq.h"
+#include "scope_task.h"
+#include "awg.h"
 
 #define LCD_TASK_STACK_WORDS    384u
 #define LCD_TASK_PRIORITY         1u
@@ -60,6 +63,12 @@ void LcdTask(void *pvParameters)
       GuiScope_Update(GuiCtrl_ProcessKeys());
     }
 
+    if ((bits & GUI_EVT_WAVE) != 0u)
+    {
+      GuiScope_DrawWave();
+      GuiScope_DrawMeasure();
+    }
+
     if ((bits & GUI_EVT_DMM) != 0u)
     {
       if (Dmm_Peek(&msg, 0u) == pdPASS)
@@ -77,8 +86,7 @@ void LcdTask(void *pvParameters)
     }
 
     /* 后续扩展位在此分派：
-     * if ((bits & GUI_EVT_WAVE) != 0u) { Scope_Update(); }
-     * if ((bits & GUI_EVT_MENU) != 0u) { Menu_Update(); }
+     * if ((bits & GUI_EVT_PAGE) != 0u) { GuiPages_Switch(); }
      */
   }
 }
@@ -88,9 +96,19 @@ void LcdTask_Start(void)
   GUI_Init();       /* 创建事件组，须在调度器启动前完成 */
   GuiCtrl_Init();   /* 创建按键队列并置默认 UI 状态 */
 
+  ScopeAcq_Init();  /* ADC1 规则组 + TIM3 时基，DMM 校准已在 DmmAcq_Start 完成 */
+  Awg_Init();       /* DAC + TIM5 + DMA，默认关闭 */
+
+  /* 按当前 GUI 档位启动采集（默认 Auto 模式） */
+  ScopeAcq_SetTimebase(GuiCtrl_TimeDivUs());
+  ScopeAcq_SetAuto(1u);
+  ScopeAcq_Start();
+
   if (xTaskCreate(LcdTask, "LcdTask", LCD_TASK_STACK_WORDS, NULL,
                   LCD_TASK_PRIORITY, NULL) != pdPASS)
   {
     Error_Handler();
   }
+
+  ScopeTask_Start();
 }

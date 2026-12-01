@@ -14,6 +14,14 @@
 
 typedef enum
 {
+  GUI_RUN_AUTO = 0,
+  GUI_RUN_NORMAL,
+  GUI_RUN_SINGLE,
+  GUI_RUN_STOP
+} gui_run_mode_t;
+
+typedef enum
+{
   GUI_FOCUS_RUNMODE = 0,
   GUI_FOCUS_SCALE_X,
   GUI_FOCUS_SCALE_Y,
