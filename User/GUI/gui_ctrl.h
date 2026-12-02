@@ -40,7 +40,7 @@ typedef struct
   uint8_t     volt_div_idx;  /* 电压/格 档位索引 */
   uint8_t     cur_x[2];      /* 画布内相对列 0..GUI_WAVE_W-1 */
   uint8_t     cur_y[2];      /* 画布内相对行 0..GUI_WAVE_H-1 */
-  uint8_t     gen_wave;      /* 0 OFF, 1 Sin, 2 Triangle, 3 Square */
+  uint8_t     gen_wave;      /* 0 OFF, 1 Sin, 2 Triangle, 3 Square, 4 Sawtooth */
   uint8_t     gen_freq_idx;
   gui_focus_t focus;
 } gui_state_t;

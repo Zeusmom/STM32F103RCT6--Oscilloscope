@@ -34,7 +34,7 @@ static const char *const s_mode_name[] = { "Auto", "Normal", "Single", "Stop" };
 #define RUN_MODE_CNT   ((uint8_t)(sizeof(s_mode_name) / sizeof(s_mode_name[0])))
 
 /* 输出波形名，0 = OFF */
-static const char *const s_wave_name[] = { "OFF", "Sin", "Triangle", "Square" };
+static const char *const s_wave_name[] = { "OFF", "Sin", "Triangle", "Square", "Sawtooth" };
 #define GEN_WAVE_CNT   ((uint8_t)(sizeof(s_wave_name) / sizeof(s_wave_name[0])))
 
 /* 波形发生器频率（Hz） */

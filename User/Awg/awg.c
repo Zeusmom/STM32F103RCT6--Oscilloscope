@@ -24,6 +24,7 @@ extern TIM_HandleTypeDef htim5;
 #define AWG_MAX_SIN        5000u
 #define AWG_MAX_TRI       10000u
 #define AWG_MAX_SQR       50000u
+#define AWG_MAX_SAW       10000u
 
 /*
  * 正弦 128 点：1241 ± 1069（约 ±0.86V DAC，输出约 ±1.7V）。
@@ -74,6 +75,30 @@ static const uint16_t s_tri128[128] =
 /* 方波 2 点：±2V */
 static const uint16_t s_sqr2[2] = { 2482u, 0u };
 
+/*
+ * 锯齿波 128 点：线性上升 0→2482（±2V），末点强制跳回 0 实现瞬时下降沿。
+ * 与三角波用同样的满量程，峰值也对齐在 +2V。
+ */
+static const uint16_t s_saw128[128] =
+{
+      0u,   19u,   39u,   59u,   78u,   98u,  118u,  137u,
+    157u,  177u,  196u,  216u,  236u,  256u,  275u,  295u,
+    315u,  334u,  354u,  374u,  393u,  413u,  433u,  453u,
+    472u,  492u,  512u,  531u,  551u,  571u,  590u,  610u,
+    630u,  650u,  669u,  689u,  709u,  728u,  748u,  768u,
+    787u,  807u,  827u,  847u,  866u,  886u,  906u,  925u,
+    945u,  965u,  984u, 1004u, 1024u, 1044u, 1063u, 1083u,
+   1103u, 1122u, 1142u, 1162u, 1181u, 1201u, 1221u, 1241u,
+   1260u, 1280u, 1300u, 1319u, 1339u, 1359u, 1378u, 1398u,
+   1418u, 1437u, 1457u, 1477u, 1497u, 1516u, 1536u, 1556u,
+   1575u, 1595u, 1615u, 1634u, 1654u, 1674u, 1694u, 1713u,
+   1733u, 1753u, 1772u, 1792u, 1812u, 1831u, 1851u, 1871u,
+   1891u, 1910u, 1930u, 1950u, 1969u, 1989u, 2009u, 2028u,
+   2048u, 2068u, 2088u, 2107u, 2127u, 2147u, 2166u, 2186u,
+   2206u, 2225u, 2245u, 2265u, 2285u, 2304u, 2324u, 2344u,
+   2363u, 2383u, 2403u, 2422u, 2442u, 2462u, 2482u,    0u
+};
+
 static const uint16_t *s_tab;
 static uint16_t s_len;
 static uint8_t  s_wave;
@@ -86,6 +111,7 @@ static uint32_t awg_max_freq(uint8_t wave)
     case 1u: return AWG_MAX_SIN;
     case 2u: return AWG_MAX_TRI;
     case 3u: return AWG_MAX_SQR;
+    case 4u: return AWG_MAX_SAW;
     default: return AWG_MAX_SQR;
   }
 }
@@ -207,7 +233,7 @@ void Awg_SetFreq(uint32_t hz)
 
 void Awg_SetWave(uint8_t wave)
 {
-  if (wave > 3u)
+  if (wave > 4u)
   {
     wave = 0u;
   }
@@ -231,6 +257,10 @@ void Awg_SetWave(uint8_t wave)
     case 2u:
       s_tab = s_tri128;
       s_len = (uint16_t)(sizeof(s_tri128) / sizeof(s_tri128[0]));
+      break;
+    case 4u:
+      s_tab = s_saw128;
+      s_len = (uint16_t)(sizeof(s_saw128) / sizeof(s_saw128[0]));
       break;
     default:
       s_tab = s_sqr2;
