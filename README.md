@@ -1,6 +1,8 @@
 # STM32F103RCT6 三合一掌上仪器
 
 基于 STM32F103RCT6 + FreeRTOS 的掌上仪器，集成 **示波器、万用表、信号发生器**，共用一路模拟前端与一块 320×240 彩屏。
+硬件是铁头山羊的FreeRTOS的教学套件，学完之后写了一套新代码架构，仅作练习，精度不高供参考
+
 
 - MCU：STM32F103RCT6（LQFP64，Cortex-M3 @72MHz）
 - 系统：FreeRTOS（5 个任务，100Hz tick）
