@@ -18,5 +18,5 @@ desktop.ini
 # IDE 个人配置
 .settings/
 
-# 学习板示例工程（含 43MB 构建产物，仅作参考）
-.trae/demo/
+# AI 助手工作区（技能、规则等，属本地工具配置，不入库）
+.trae/
