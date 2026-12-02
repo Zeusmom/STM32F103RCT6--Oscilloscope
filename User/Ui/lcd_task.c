@@ -9,10 +9,10 @@
 #include "GUI/gui_dmm.h"
 #include "GUI/gui_ps.h"
 #include "GUI/gui_scope.h"
-#include "dmm_task.h"
-#include "scope_acq.h"
-#include "scope_task.h"
-#include "awg.h"
+#include "Dmm/dmm_task.h"
+#include "Scope/scope_acq.h"
+#include "Scope/scope_task.h"
+#include "Awg/awg.h"
 
 #define LCD_TASK_STACK_WORDS    384u
 #define LCD_TASK_PRIORITY         1u

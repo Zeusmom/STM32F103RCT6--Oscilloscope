@@ -21,7 +21,7 @@
 
 #include "main.h"
 #include "scope_acq.h"
-#include "dmm_acq.h"
+#include "Dmm/dmm_acq.h"
 
 extern ADC_HandleTypeDef hadc1;
 extern DMA_HandleTypeDef hdma_adc1;

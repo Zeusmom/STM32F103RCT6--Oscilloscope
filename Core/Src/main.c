@@ -23,11 +23,11 @@
 /* USER CODE BEGIN Includes */
 #include "FreeRTOS.h"
 #include "task.h"
-#include "key_task.h"
-#include "buzzer_task.h"
-#include "lcd_task.h"
-#include "dmm_task.h"
-#include "dmm_acq.h"
+#include "Ui/key_task.h"
+#include "Ui/buzzer_task.h"
+#include "Ui/lcd_task.h"
+#include "Dmm/dmm_task.h"
+#include "Dmm/dmm_acq.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/

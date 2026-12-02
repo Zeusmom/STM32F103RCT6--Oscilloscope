@@ -5,7 +5,7 @@
 
 #include "main.h"
 #include "key.h"
-#include "scope_acq.h"
+#include "Scope/scope_acq.h"
 #include "GUI/gui.h"
 #include "GUI/gui_ctrl.h"
 

@@ -21,7 +21,7 @@
 #include "GUI/gui_dmm.h"
 #include "GUI/gui_ps.h"
 #include "GUI/gui_scope.h"
-#include "scope_acq.h"
+#include "Scope/scope_acq.h"
 
 /* ---- 波形画布 ---- */
 #define SC_WAVE_X       8u
@@ -707,7 +707,7 @@ static uint8_t s_meas_len;
 static void scope_measure_text(void)
 {
   char vb[10];
-  char buf[20];
+  char buf[16];
   int32_t vpp_mv;
 
   if (s_frame.valid == 0u)
@@ -771,6 +771,9 @@ static void wave_overlay_text(uint16_t *line, uint16_t rel)
   }
 }
 
+/* 上一帧 row_lo/row_hi 的校验和：检测波形是否整体变了（包括水平移位） */
+static uint16_t s_last_row_chk;
+
 void GuiScope_DrawWave(void)
 {
   const gui_state_t *s = GuiCtrl_State();
@@ -781,6 +784,7 @@ void GuiScope_DrawWave(void)
   uint16_t x;
   uint16_t rel;
   uint16_t sum;
+  uint16_t row_chk;
 
   scope_measure_text();   /* 本帧读数文字，稍后直接叠进行缓冲 */
 
@@ -803,7 +807,7 @@ void GuiScope_DrawWave(void)
 
     /*
      * 相邻列补竖线：把本列延伸到上一列最近的端点。
-     * 否则斜率较大时列与列之间会出现缺口，看起来像波形断裂/撕裂。
+     * 否则斜率较大时列与列之间会出现缺口（尤其方波边沿）。
      */
     for (x = 1u; x < GUI_WAVE_W; x++)
     {
@@ -815,6 +819,29 @@ void GuiScope_DrawWave(void)
       {
         row_hi[x] = row_lo[x - 1u];
       }
+    }
+
+    /*
+     * 帧级校验：对 row_lo/row_hi 做 XOR 加和。
+     * 只要波形整体有任何变化（包括水平移位、频率变化、幅度变化），
+     * row_lo/row_hi 的值就会变，校验和就会变。
+     *
+     * 为什么不能用行级颜色累加做校验？
+     *   对称波形（正弦、方波、三角）水平移位 1 列后，每行 trace/panel
+     *   的数量不变，简单累加得到的 sum 也不变 → 去重误判为"没变化"，
+     *   跳过推送 → 旧像素残留。
+     */
+    row_chk = 0u;
+    for (x = 0u; x < GUI_WAVE_W; x++)
+    {
+      row_chk = (uint16_t)(row_chk ^
+                           (uint16_t)(row_lo[x] + row_hi[x]));
+    }
+    if (row_chk != s_last_row_chk)
+    {
+      s_last_row_chk = row_chk;
+      /* 波形整体变了：强制所有行重画，把上一帧残留的旧像素清掉 */
+      memset(s_row_valid, 0, sizeof(s_row_valid));
     }
   }
 

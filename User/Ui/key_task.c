@@ -4,7 +4,7 @@
 #include "main.h"
 #include "key.h"
 #include "key_task.h"
-#include "buzzer_task.h"
+#include "Ui/buzzer_task.h"
 #include "GUI/gui_ctrl.h"
 
 #define KEY_TASK_STACK_WORDS    256u

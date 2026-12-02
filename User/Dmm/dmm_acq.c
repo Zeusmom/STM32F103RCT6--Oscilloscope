@@ -19,7 +19,7 @@
 #include "task.h"
 
 #include "main.h"
-#include "dmm_task.h"
+#include "Dmm/dmm_task.h"
 #include "dmm_acq.h"
 
 #define DMM_ACQ_STACK_WORDS      256u

@@ -13,7 +13,7 @@
 
 #include "main.h"
 #include "awg.h"
-#include "gui_ctrl.h"
+#include "GUI/gui_ctrl.h"
 
 extern DAC_HandleTypeDef hdac;
 extern TIM_HandleTypeDef htim5;

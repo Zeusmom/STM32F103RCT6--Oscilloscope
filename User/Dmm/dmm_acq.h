@@ -1,7 +1,7 @@
 #ifndef DMM_ACQ_H_
 #define DMM_ACQ_H_
 
-#include "dmm_task.h"
+#include "Dmm/dmm_task.h"
 
 /* 启动采集任务（调度器启动前调用，依赖 DmmTask_Start 已创建邮箱） */
 void DmmAcq_Start(void);
