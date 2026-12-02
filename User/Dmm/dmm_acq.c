@@ -58,6 +58,24 @@
  */
 #define DMM_ZERO_CAL_MV          3300   /* zero_mv 标定时的 VDDA */
 
+/*
+ * 欧姆档电路（见原理图 SW5/SW6）：
+ *   +2.5V → 参考电阻 Rref → 被测电阻 Rx → AGND
+ *   ADC 前端测 Rx 两端电压，经 1/2 分压 + 1V 偏置后进 PB1，故：
+ *     V_rx = 2 * (V_adc - V_bias)
+ *     Rx   = Rref * V_rx / (V_DRIVE - V_rx)
+ * 各档 Rref：1k→200Ω，10k→2k，100k→20k，1M→200k。
+ *
+ * 注意：电压档的分压网络 R6+R12+R19+R22+R24+R26 = 1MΩ 在欧姆档
+ * 仍并接在 DMM_INPUT–AGND 上，与被测电阻并联，测到的是 Rx∥1MΩ，
+ * 必须按并联公式还原：
+ *   Rx = R_meas * 1M / (1M - R_meas)
+ */
+#define DMM_OHM_VDRIVE_UV      2500000   /* 欧姆档激励电压 +2.5V（µV） */
+#define DMM_OHM_OL_UV           200000   /* 距激励电压 200mV 以内判为开路 */
+#define DMM_OHM_DIVIDER_R      1000000   /* 电压分压网络总阻值，欧姆档并联在被测电阻上 */
+#define DMM_OHM_DIVIDER_MAX     990000   /* 接近分压网络阻值即认为开路 */
+
 #define DMM_EVT_JEOC   (1u << 0)
 
 extern ADC_HandleTypeDef hadc1;
@@ -66,7 +84,7 @@ extern TIM_HandleTypeDef htim2;
 /*
  * 每档参数：
  *   divider  —— 电压档分压比 K：Vin = (V_adc - V_bias) * K
- *   i_ua     —— 电阻档恒流激励电流（µA）：R = U / I，1µV / 1µA = 1Ω
+ *   r_ref    —— 电阻档参考电阻（Ω）：Rx = Rref * V_rx / (V_drive - V_rx)
  * port/pin 为拨码开关输入脚：高电平表示选中该档，全低为 1k 档。
  */
 typedef struct
@@ -75,20 +93,20 @@ typedef struct
   uint16_t      pin;
   uint8_t       is_voltage;
   int32_t       divider;
-  int32_t       i_ua;
+  int32_t       r_ref;
   int32_t       zero_mv;   /* 该档零点：输入短接时 PB1 的电压（mV） */
 } dmm_range_cfg_t;
 
 /* 顺序即优先级：多路同时为高时取靠前的档位 */
 static const dmm_range_cfg_t s_ranges[DMM_RANGE_NUM] =
 {
-  /* 50V  */ { GPIOB, DMM_50V_Pin,  1u, 50, 0,   1009 },
-  /* 10V  */ { GPIOB, DMM_10V_Pin,  1u, 10, 0,   1011 },
-  /* 2V   */ { GPIOB, DMM_2V_Pin,   1u,  2, 0,   1020 },
-  /* 1k   */ { NULL,  0u,           0u,  0, 1000, 1020 },
-  /* 10k  */ { GPIOB, DMM_10K_Pin,  0u,  0,  100, 1020 },
-  /* 100k */ { GPIOC, DMM_100K_Pin, 0u,  0,   10, 1020 },
-  /* 1M   */ { GPIOC, DMM_1M_Pin,   0u,  0,    1, 1020 },
+  /* 50V  */ { GPIOB, DMM_50V_Pin,  1u, 50,      0, 1009 },
+  /* 10V  */ { GPIOB, DMM_10V_Pin,  1u, 10,      0, 1011 },
+  /* 2V   */ { GPIOB, DMM_2V_Pin,   1u,  2,      0, 1020 },
+  /* 1k   */ { NULL,  0u,           0u,  0,    200, 1020 },
+  /* 10k  */ { GPIOB, DMM_10K_Pin,  0u,  0,   2000, 1020 },
+  /* 100k */ { GPIOC, DMM_100K_Pin, 0u,  0,  20000, 1020 },
+  /* 1M   */ { GPIOC, DMM_1M_Pin,   0u,  0, 200000, 1020 },
 };
 
 /* JEOC 中断写入、任务读取的最近一次注入组结果 */
@@ -210,18 +228,42 @@ static int32_t dmm_convert(uint32_t raw, dmm_range_t range, int32_t vdda_mv)
     return (int32_t)vin;
   }
 
-  if (cfg->i_ua <= 0)
+  if (cfg->r_ref <= 0)
   {
     return 0;
   }
 
-  /* R = U / I：µV / µA = Ω */
-  d = uv / (int64_t)cfg->i_ua;
-  if (d < 0)
+  /*
+   * 欧姆档：Rref 与 Rx 串联在 +2.5V 激励上，ADC 测 Rx 两端电压。
+   *   V_rx = 2 * uv（前端 1/2 分压已由电压档 K=2 体现，这里补上）
+   *   R_meas = Rref * V_rx / (V_drive - V_rx)
+   *   最后按并联还原 Rx：R_meas = Rx ∥ 1MΩ（电压分压网络）
+   */
+  d = uv * 2;
+
+  if (d <= 0)
   {
-    d = 0;
+    return 0;
   }
-  return (int32_t)d;
+
+  if (d >= ((int64_t)DMM_OHM_VDRIVE_UV - (int64_t)DMM_OHM_OL_UV))
+  {
+    return DMM_OHM_OVERFLOW;
+  }
+
+  {
+    int64_t rm = ((int64_t)cfg->r_ref * d) /
+                 ((int64_t)DMM_OHM_VDRIVE_UV - d);
+
+    /* 越接近分压网络阻值，说明被测电阻越大，已超出可测范围 */
+    if ((rm <= 0) || (rm >= (int64_t)DMM_OHM_DIVIDER_MAX))
+    {
+      return (rm <= 0) ? 0 : DMM_OHM_OVERFLOW;
+    }
+
+    return (int32_t)((rm * (int64_t)DMM_OHM_DIVIDER_R) /
+                     ((int64_t)DMM_OHM_DIVIDER_R - rm));
+  }
 }
 
 static void dmm_process(void)

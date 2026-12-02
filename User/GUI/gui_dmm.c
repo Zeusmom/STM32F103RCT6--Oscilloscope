@@ -4,6 +4,7 @@
 #include "lcd.h"
 #include "GUI/gui_common.h"
 #include "GUI/gui_dmm.h"
+#include "Dmm/dmm_task.h"
 
 #define DMM_RANGE_COUNT   7u
 
@@ -79,7 +80,13 @@ static void dmm_format(char *buf, size_t len, int32_t value, uint8_t range, uint
     return;
   }
 
-  /* 电阻档：单位 Ω，自适应 k/M */
+  /* 电阻档：单位 Ω，自适应 k/M；开路显示 OL */
+  if (value == DMM_OHM_OVERFLOW)
+  {
+    (void)snprintf(buf, len, "OL");
+    return;
+  }
+
   if (a >= 1000000u)
   {
     (void)snprintf(buf, len, "%lu.%03luMR",

@@ -18,6 +18,9 @@ typedef enum
   DMM_RANGE_NUM
 } dmm_range_t;
 
+/* 电阻档开路（超量程）哨兵值，界面显示 OL */
+#define DMM_OHM_OVERFLOW   0x7FFFFFFF
+
 /* 一次 DMM 测量结果，通过邮箱（长度 1 的队列 + 覆盖写）传递 */
 typedef struct
 {
