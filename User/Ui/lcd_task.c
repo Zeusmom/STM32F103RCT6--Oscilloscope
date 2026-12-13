@@ -4,6 +4,8 @@
 #include "main.h"
 #include "lcd.h"
 #include "lcd_task.h"
+#include "lvgl.h"
+#include "Ui/lvgl_port.h"
 #include "GUI/gui.h"
 #include "GUI/gui_ctrl.h"
 #include "GUI/gui_dmm.h"
@@ -14,12 +16,11 @@
 #include "Scope/scope_task.h"
 #include "Awg/awg.h"
 
-#define LCD_TASK_STACK_WORDS    384u
+#define LCD_TASK_STACK_WORDS    1024u
 #define LCD_TASK_PRIORITY         1u
-#define LCD_HEARTBEAT_MS       1000u   /* 无脏位时的兜底节拍：抗偶发像素扰动，
-                                          稳态下因 widget 内容去重不会产生 SPI 传输 */
+#define LCD_REFRESH_MS           20u
+#define LCD_HEARTBEAT_MS       1000u
 
-/* 静态层：上电或切页时画一次（整页布局在 gui_scope.c） */
 static void ui_repaint(void)
 {
   GuiScope_Repaint();
@@ -29,29 +30,20 @@ void LcdTask(void *pvParameters)
 {
   dmm_msg_t msg;
   gui_evt_t bits;
+  TickType_t last_heartbeat;
 
   (void)pvParameters;
 
   LCD_Init();
   LCD_Backlight(true);
-
+  LvglPort_Init();
   ui_repaint();
+  last_heartbeat = xTaskGetTickCount();
 
   for (;;)
   {
-    /* 阻塞等待脏位：只有生产者置脏时才被唤醒（调度级按需） */
-    bits = GUI_WaitDirty(pdMS_TO_TICKS(LCD_HEARTBEAT_MS));
-
-    if (bits == 0u)
-    {
-      /* 心跳超时：取最新值重推一次，widget 内容去重会跳过未变化的部分 */
-      if (Dmm_Peek(&msg, 0u) == pdPASS)
-      {
-        Dmm_Update(msg.value, msg.range_idx, msg.valid);
-        Ps_Update(msg.ps_mv, msg.ps_valid);
-      }
-      continue;
-    }
+    /* 原事件与页面逻辑不变，LVGL 只在 LcdTask 中执行 */
+    bits = GUI_WaitDirty(pdMS_TO_TICKS(LCD_REFRESH_MS));
 
     if ((bits & GUI_EVT_REPAINT) != 0u)
     {
@@ -65,7 +57,7 @@ void LcdTask(void *pvParameters)
 
     if ((bits & GUI_EVT_WAVE) != 0u)
     {
-      GuiScope_DrawWave();   /* Vpp/触发状态已在行缓冲内叠加 */
+      GuiScope_DrawWave();
     }
 
     if ((bits & GUI_EVT_DMM) != 0u)
@@ -84,9 +76,18 @@ void LcdTask(void *pvParameters)
       }
     }
 
-    /* 后续扩展位在此分派：
-     * if ((bits & GUI_EVT_PAGE) != 0u) { GuiPages_Switch(); }
-     */
+    /* 保留原秒级兜底刷新；内容去重会跳过未变化的读数 */
+    if ((xTaskGetTickCount() - last_heartbeat) >= pdMS_TO_TICKS(LCD_HEARTBEAT_MS))
+    {
+      if (Dmm_Peek(&msg, 0u) == pdPASS)
+      {
+        Dmm_Update(msg.value, msg.range_idx, msg.valid);
+        Ps_Update(msg.ps_mv, msg.ps_valid);
+      }
+      last_heartbeat = xTaskGetTickCount();
+    }
+
+    (void)lv_timer_handler();
   }
 }
 

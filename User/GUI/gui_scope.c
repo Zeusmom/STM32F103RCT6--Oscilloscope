@@ -1,21 +1,10 @@
 /*
- * 示波器整页布局与局部重绘。
- *
- * 坐标使用 lcd.h 的“数学坐标”：原点在左下角，y 传的是形状底边。
- * 屏幕 320x240，分区如下（从下往上）：
- *    y   4.. 28  底栏：稳压电源标签 + 万用表标签
- *    y  38..182  波形画布（216x144，9 列 x 6 行网格）
- *    y 186..202  Δx / Δy 读数
- *    y 204..238  游标标签两行 + 右上角缩放标签
- *    x 228..316  右侧面板列：Run Mode / Scale / Cursor / Generate
- *
- * 所有数值来自 gui_ctrl 的 UI 状态，本文件只负责画。
+ * 原示波器单页面的 LVGL 渲染实现。
+ * 状态、采样换算和按键功能仍由 gui_ctrl/scope_acq 提供，本文件只负责显示。
  */
 #include <stdio.h>
 #include <string.h>
 
-#include "lcd.h"
-#include "lcd_font.h"
 #include "GUI/gui_common.h"
 #include "GUI/gui_ctrl.h"
 #include "GUI/gui_dmm.h"
@@ -23,42 +12,70 @@
 #include "GUI/gui_scope.h"
 #include "Scope/scope_acq.h"
 
-/* ---- 波形画布 ---- */
 #define SC_WAVE_X       8u
 #define SC_WAVE_Y      38u
 #define SC_WAVE_W      GUI_WAVE_W
 #define SC_WAVE_H      GUI_WAVE_H
 #define SC_GRID_STEP   24u
 
-/* ---- 游标标签（最坏 20 字符 = 160 px） ---- */
 #define SC_LABEL_X      8u
 #define SC_LABEL_W    164u
 #define SC_ROW1_Y     222u
 #define SC_ROW2_Y     204u
 #define SC_DELTA_Y    186u
-
-/* ---- 缩放标签 ---- */
 #define SC_ZOOM_X     174u
 #define SC_ZOOM_W      50u
 
-/* ---- 右侧面板列 ---- */
 #define SC_PANEL_X    228u
 #define SC_PANEL_W     88u
 #define SC_TITLE_H     16u
+#define SC_BUTTON_CNT   9u
 
-/* 游标对配色：pair1 蓝、pair2 红，与标签条一致 */
 #define SC_CUR_COLOR0  GUI_ACCENT
 #define SC_CUR_COLOR1  GUI_WARN
+#define SC_TRACE_COLOR GUI_OK
 
-/* 已经画到屏幕上的游标位置，用于擦旧画新 */
+#define SC_UP_TO_LV(y, h)  (LCD_HEIGHT - (y) - (h))
+
+typedef struct
+{
+  lv_obj_t *box;
+  lv_obj_t *label;
+} scope_button_t;
+
+static lv_obj_t *s_root;
+static lv_obj_t *s_wave;
+static lv_obj_t *s_meas_label;
+static lv_obj_t *s_cursor_label[2];
+static lv_obj_t *s_delta_label;
+static lv_obj_t *s_zoom_label[2];
+static scope_button_t s_buttons[SC_BUTTON_CNT];
+
+static lv_style_t s_style_panel;
+static lv_style_t s_style_header;
+static lv_style_t s_style_button;
+static lv_style_t s_style_button_focused;
+static lv_style_t s_style_text;
+static lv_style_t s_style_cursor0;
+static lv_style_t s_style_cursor1;
+static lv_style_t s_style_zoom;
+
 static uint8_t s_drawn_x[2];
 static uint8_t s_drawn_y[2];
+static uint8_t s_drawn_focus = 0xFFu;
+static uint8_t s_drawn_mode = 0xFFu;
+static uint8_t s_drawn_wave = 0xFFu;
+static uint8_t s_drawn_freq = 0xFFu;
 
-/* -------------------------------------------------------------------------- */
-/* 数值格式化                                                                 */
-/* -------------------------------------------------------------------------- */
+static scope_frame_t s_frame;
+static int16_t s_row_lo[SCOPE_COL_NUM];
+static int16_t s_row_hi[SCOPE_COL_NUM];
+static uint16_t s_last_row_chk;
+static uint8_t s_wave_valid;
+static char s_meas[20];
 
-/* 时间：总长 <= 6 字符 */
+/* ---- 原有数值格式化与游标换算 ---- */
+
 static void fmt_time_us(uint32_t us, char *b, size_t n)
 {
   if (us < 1000u)
@@ -90,7 +107,6 @@ static void fmt_time_us(uint32_t us, char *b, size_t n)
   }
 }
 
-/* 电压：总长 <= 6 字符 */
 static void fmt_volt_mv(int32_t mv, char *b, size_t n)
 {
   const char *sign = (mv < 0) ? "-" : "";
@@ -112,7 +128,6 @@ static void fmt_volt_mv(int32_t mv, char *b, size_t n)
   }
 }
 
-/* 发生器频率：<= 9 字符 */
 static void fmt_freq_hz(uint32_t hz, char *b, size_t n)
 {
   if (hz < 1000u)
@@ -131,243 +146,501 @@ static void fmt_freq_hz(uint32_t hz, char *b, size_t n)
   }
 }
 
-/* 画布内相对列 -> 时间（微秒） */
 static uint32_t time_at(uint8_t x_px)
 {
   return (uint32_t)(((uint32_t)x_px * GuiCtrl_TimeDivUs()) / SC_GRID_STEP);
 }
 
-/* 画布内相对行 -> 电压（毫伏），中心行为 0 */
 static int32_t volt_at(uint8_t y_px)
 {
   int32_t v = ((int32_t)y_px - (int32_t)(SC_WAVE_H / 2u)) * (int32_t)GuiCtrl_VoltDivMv();
-
   return v / (int32_t)SC_GRID_STEP;
 }
 
-/* -------------------------------------------------------------------------- */
-/* 基础绘制                                                                   */
-/* -------------------------------------------------------------------------- */
-
-/* 文本水平居中；bg 必须与所在区域底色一致，否则会出现色块 */
-static void text_center(uint16_t x, uint16_t w, uint16_t y, const char *s,
-                        uint16_t fg, uint16_t bg)
+/* ADC 码值 -> 画布相对行（0 底边，143 顶边），公式保持不变 */
+static int16_t code_to_row(uint16_t code)
 {
-  uint16_t tw = (uint16_t)(strlen(s) * GUI_CHAR_W);
+  int32_t vdda = (int32_t)ScopeAcq_VddaMv();
+  int32_t volt = (int32_t)GuiCtrl_VoltDivMv();
+  int32_t mv;
+  int32_t row;
 
-  if (tw >= w)
+  if (volt < 1)
   {
-    LCD_DrawStringUp(x, y, s, fg, bg);
-    return;
+    volt = 1;
   }
-  LCD_DrawStringUp((uint16_t)(x + ((w - tw) / 2u)), y, s, fg, bg);
+
+  mv = (2 * (int32_t)code * vdda) / 4095 - 2500;
+  row = (int32_t)(GUI_WAVE_H / 2u) + (mv * (int32_t)(GUI_WAVE_H / 6u)) / volt;
+
+  if (row < 0)
+  {
+    row = 0;
+  }
+  if (row > (int32_t)(GUI_WAVE_H - 1u))
+  {
+    row = (int32_t)(GUI_WAVE_H - 1u);
+  }
+  return (int16_t)row;
 }
 
-/* 面板外框 + 顶部标题栏（标题栏在面板上方 16 像素） */
-static void panel_frame(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
-                        const char *title)
+/* 重新生成 216 列 min/max，并用帧级校验跳过内容相同的重绘 */
+static uint8_t wave_rebuild(void)
 {
-  LCD_FillRectUp(x, y, w, h, GUI_PANEL);
-  LCD_FillRectUp((uint16_t)(x + 1u), (uint16_t)(y + h - SC_TITLE_H),
-                 (uint16_t)(w - 2u), SC_TITLE_H, GUI_ACCENT);
-  LCD_DrawStringUp((uint16_t)(x + 4u), (uint16_t)(y + h - SC_TITLE_H),
-                   title, GUI_PANEL, GUI_ACCENT);
-  /* 边框最后画，避免被文字的底色擦断 */
-  LCD_DrawRectUp(x, y, w, h, GUI_FRAME);
+  uint8_t was_valid = s_wave_valid;
+  uint16_t row_chk = 0u;
+  uint16_t x;
+
+  if (s_frame.valid == 0u)
+  {
+    s_wave_valid = 0u;
+    return was_valid;
+  }
+
+  for (x = 0u; x < GUI_WAVE_W; x++)
+  {
+    int16_t lo = code_to_row(s_frame.ymin[x]);
+    int16_t hi = code_to_row(s_frame.ymax[x]);
+
+    if (lo > hi)
+    {
+      int16_t t = lo;
+      lo = hi;
+      hi = t;
+    }
+    s_row_lo[x] = lo;
+    s_row_hi[x] = hi;
+  }
+
+  /* 相邻列补竖线，保持方波边沿和陡峭斜率连续 */
+  for (x = 1u; x < GUI_WAVE_W; x++)
+  {
+    if (s_row_lo[x] > s_row_hi[x - 1u])
+    {
+      s_row_lo[x] = s_row_hi[x - 1u];
+    }
+    if (s_row_hi[x] < s_row_lo[x - 1u])
+    {
+      s_row_hi[x] = s_row_lo[x - 1u];
+    }
+    row_chk = (uint16_t)(row_chk ^ (uint16_t)(s_row_lo[x] + s_row_hi[x]));
+  }
+  row_chk = (uint16_t)(row_chk ^ (uint16_t)(s_row_lo[0] + s_row_hi[0]));
+
+  s_wave_valid = 1u;
+  if ((was_valid != 0u) && (row_chk == s_last_row_chk))
+  {
+    return 0u;
+  }
+
+  s_last_row_chk = row_chk;
+  return 1u;
 }
 
-/* 面板内按钮：on 非 0 表示选中/焦点（高亮底色） */
-static void panel_button(uint16_t x, uint16_t y, uint16_t w, const char *s,
-                         uint8_t on)
+static void scope_measure_text(void)
 {
-  uint16_t bg = (on != 0u) ? GUI_ACCENT : GUI_BG;
-  uint16_t fg = (on != 0u) ? GUI_PANEL : GUI_TEXT;
+  char vb[10];
+  char buf[16];
+  int32_t vpp_mv;
 
-  LCD_FillRectUp(x, y, w, 16u, bg);
-  text_center(x, w, y, s, fg, bg);
-  LCD_DrawRectUp(x, y, w, 16u, GUI_FRAME);
+  if (s_frame.valid == 0u)
+  {
+    (void)snprintf(buf, sizeof(buf), "WAIT");
+  }
+  else
+  {
+    vpp_mv = (2 * (int32_t)s_frame.vpp_code * (int32_t)ScopeAcq_VddaMv()) / 4095;
+    fmt_volt_mv(vpp_mv, vb, sizeof(vb));
+    (void)snprintf(buf, sizeof(buf), "Vpp:%s", vb);
+  }
+
+  (void)snprintf(s_meas, sizeof(s_meas), "%c %s",
+                 ((s_frame.valid != 0u) && (s_frame.triggered != 0u)) ? 'T' : 'A', buf);
 }
 
-/* -------------------------------------------------------------------------- */
-/* 波形画布与游标                                                             */
-/* -------------------------------------------------------------------------- */
-
-/* 画布某一列（相对列）在没有竖直游标时应有的底色 */
-static uint16_t col_base(uint16_t rel)
+static void draw_fill(lv_draw_ctx_t *ctx, lv_draw_rect_dsc_t *dsc,
+                      lv_color_t color, lv_coord_t x1, lv_coord_t y1,
+                      lv_coord_t x2, lv_coord_t y2)
 {
-  if (rel == (SC_WAVE_W / 2u))
-  {
-    return GUI_TEXT_DIM;
-  }
-  if ((rel == 0u) || (rel == (SC_WAVE_W - 1u)))
-  {
-    return GUI_FRAME;
-  }
-  if ((rel % SC_GRID_STEP) == 0u)
-  {
-    return GUI_FRAME;
-  }
-  return GUI_PANEL;
+  lv_area_t area;
+
+  area.x1 = x1;
+  area.y1 = y1;
+  area.x2 = x2;
+  area.y2 = y2;
+  dsc->bg_color = color;
+  lv_draw_rect(ctx, dsc, &area);
 }
 
-/* 画布某一行（相对行）在没有水平游标时应有的底色 */
-static uint16_t row_base(uint16_t rel)
-{
-  if (rel == (SC_WAVE_H / 2u))
-  {
-    return GUI_TEXT_DIM;
-  }
-  if ((rel == 0u) || (rel == (SC_WAVE_H - 1u)))
-  {
-    return GUI_FRAME;
-  }
-  if ((rel % SC_GRID_STEP) == 0u)
-  {
-    return GUI_FRAME;
-  }
-  return GUI_PANEL;
-}
-
-/*
- * 重画一整列（含旧游标擦除）。
- * 逐像素上色：先按“普通列”恢复网格/中心线/边框，再叠加水平游标；
- * 若该列本身就是某根竖直游标，则整列用游标色。
- */
-static void wave_paint_column(uint16_t x_abs)
+/* 波形、网格与四根游标全部由 LVGL 软件绘制，无整幅 Canvas 缓冲 */
+static void wave_draw_event(lv_event_t *e)
 {
   const gui_state_t *s = GuiCtrl_State();
-  uint16_t rel = (uint16_t)(x_abs - SC_WAVE_X);
-  uint16_t base = col_base(rel);
-  uint8_t is_cursor = 0u;
-  uint16_t y;
-
-  if (x_abs == (uint16_t)(SC_WAVE_X + s->cur_x[0]))
-  {
-    base = SC_CUR_COLOR0;
-    is_cursor = 1u;
-  }
-  else if (x_abs == (uint16_t)(SC_WAVE_X + s->cur_x[1]))
-  {
-    base = SC_CUR_COLOR1;
-    is_cursor = 1u;
-  }
-
-  for (y = 0u; y < SC_WAVE_H; y++)
-  {
-    uint16_t color;
-
-    if (is_cursor != 0u)
-    {
-      color = base;
-    }
-    else if ((y == 0u) || (y == (SC_WAVE_H - 1u)))
-    {
-      color = GUI_FRAME;                       /* 上下边框 */
-    }
-    else if (y == (SC_WAVE_H / 2u))
-    {
-      color = GUI_TEXT_DIM;                    /* 中心线 */
-    }
-    else if ((y % SC_GRID_STEP) == 0u)
-    {
-      color = GUI_FRAME;                       /* 水平网格 */
-    }
-    else
-    {
-      color = base;
-    }
-
-    /* 水平游标压在最上层 */
-    if (y == s->cur_y[0])
-    {
-      color = SC_CUR_COLOR0;
-    }
-    else if (y == s->cur_y[1])
-    {
-      color = SC_CUR_COLOR1;
-    }
-
-    LCD_DrawPixelUp(x_abs, (uint16_t)(SC_WAVE_Y + y), color);
-  }
-}
-
-/* 重画一整行（含旧游标擦除） */
-static void wave_paint_row(uint16_t y_abs)
-{
-  const gui_state_t *s = GuiCtrl_State();
-  uint16_t rel = (uint16_t)(y_abs - SC_WAVE_Y);
-  uint16_t base = row_base(rel);
-  uint8_t is_cursor = 0u;
+  lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(e);
+  lv_draw_rect_dsc_t dsc;
+  lv_area_t coords;
   uint16_t i;
 
-  if (y_abs == (uint16_t)(SC_WAVE_Y + s->cur_y[0]))
-  {
-    base = SC_CUR_COLOR0;
-    is_cursor = 1u;
-  }
-  else if (y_abs == (uint16_t)(SC_WAVE_Y + s->cur_y[1]))
-  {
-    base = SC_CUR_COLOR1;
-    is_cursor = 1u;
-  }
-
-  /* 一次 FillRect 铺满整行 */
-  LCD_DrawHLineUp(SC_WAVE_X, y_abs, SC_WAVE_W, base);
-
-  if (is_cursor == 0u)
-  {
-    /* 补回被这一行覆盖的竖网格、中心线、左右边框 */
-    LCD_DrawPixelUp(SC_WAVE_X, y_abs, GUI_FRAME);
-    LCD_DrawPixelUp((uint16_t)(SC_WAVE_X + SC_WAVE_W - 1u), y_abs, GUI_FRAME);
-    for (i = 1u; i < (SC_WAVE_W / SC_GRID_STEP); i++)
-    {
-      LCD_DrawPixelUp((uint16_t)(SC_WAVE_X + i * SC_GRID_STEP), y_abs, GUI_FRAME);
-    }
-    LCD_DrawPixelUp((uint16_t)(SC_WAVE_X + SC_WAVE_W / 2u), y_abs, GUI_TEXT_DIM);
-  }
-
-  /* 竖游标压在最上层 */
-  LCD_DrawPixelUp((uint16_t)(SC_WAVE_X + s->cur_x[0]), y_abs, SC_CUR_COLOR0);
-  LCD_DrawPixelUp((uint16_t)(SC_WAVE_X + s->cur_x[1]), y_abs, SC_CUR_COLOR1);
-}
-
-/* 画布底：外框、网格、中心十字线，再按状态画 4 根游标 */
-static void wave_canvas(void)
-{
-  const gui_state_t *s = GuiCtrl_State();
-  uint16_t i;
-
-  LCD_FillRectUp(SC_WAVE_X, SC_WAVE_Y, SC_WAVE_W, SC_WAVE_H, GUI_PANEL);
-  LCD_DrawRectUp(SC_WAVE_X, SC_WAVE_Y, SC_WAVE_W, SC_WAVE_H, GUI_FRAME);
+  lv_obj_get_coords(s_wave, &coords);
+  lv_draw_rect_dsc_init(&dsc);
+  dsc.bg_opa = LV_OPA_COVER;
+  dsc.border_width = 0;
+  dsc.radius = 0;
 
   for (i = 1u; i < (SC_WAVE_W / SC_GRID_STEP); i++)
   {
-    LCD_DrawVLineUp((uint16_t)(SC_WAVE_X + i * SC_GRID_STEP),
-                    SC_WAVE_Y, SC_WAVE_H, GUI_FRAME);
+    lv_coord_t x = (lv_coord_t)(coords.x1 + i * SC_GRID_STEP);
+    draw_fill(ctx, &dsc, GUI_FRAME, x, (lv_coord_t)(coords.y1 + 1), x,
+              (lv_coord_t)(coords.y2 - 1));
   }
   for (i = 1u; i < (SC_WAVE_H / SC_GRID_STEP); i++)
   {
-    LCD_DrawHLineUp(SC_WAVE_X, (uint16_t)(SC_WAVE_Y + i * SC_GRID_STEP),
-                    SC_WAVE_W, GUI_FRAME);
+    lv_coord_t y = (lv_coord_t)(coords.y2 - i * SC_GRID_STEP);
+    draw_fill(ctx, &dsc, GUI_FRAME, (lv_coord_t)(coords.x1 + 1), y,
+              (lv_coord_t)(coords.x2 - 1), y);
   }
 
-  LCD_DrawVLineUp((uint16_t)(SC_WAVE_X + SC_WAVE_W / 2u),
-                  SC_WAVE_Y, SC_WAVE_H, GUI_TEXT_DIM);
-  LCD_DrawHLineUp(SC_WAVE_X, (uint16_t)(SC_WAVE_Y + SC_WAVE_H / 2u),
-                  SC_WAVE_W, GUI_TEXT_DIM);
+  draw_fill(ctx, &dsc, GUI_TEXT_DIM,
+            (lv_coord_t)(coords.x1 + SC_WAVE_W / 2u), coords.y1,
+            (lv_coord_t)(coords.x1 + SC_WAVE_W / 2u), coords.y2);
+  draw_fill(ctx, &dsc, GUI_TEXT_DIM, coords.x1,
+            (lv_coord_t)(coords.y2 - SC_WAVE_H / 2u), coords.x2,
+            (lv_coord_t)(coords.y2 - SC_WAVE_H / 2u));
 
-  s_drawn_x[0] = s->cur_x[0];
-  s_drawn_x[1] = s->cur_x[1];
-  s_drawn_y[0] = s->cur_y[0];
-  s_drawn_y[1] = s->cur_y[1];
+  if (s_wave_valid != 0u)
+  {
+    for (i = 0u; i < GUI_WAVE_W; i++)
+    {
+      lv_coord_t x = (lv_coord_t)(coords.x1 + i);
+      draw_fill(ctx, &dsc, SC_TRACE_COLOR, x,
+                (lv_coord_t)(coords.y2 - s_row_hi[i]), x,
+                (lv_coord_t)(coords.y2 - s_row_lo[i]));
+    }
+  }
 
-  wave_paint_column((uint16_t)(SC_WAVE_X + s_drawn_x[0]));
-  wave_paint_column((uint16_t)(SC_WAVE_X + s_drawn_x[1]));
-  wave_paint_row((uint16_t)(SC_WAVE_Y + s_drawn_y[0]));
-  wave_paint_row((uint16_t)(SC_WAVE_Y + s_drawn_y[1]));
+  for (i = 0u; i < 2u; i++)
+  {
+    lv_color_t color = (i == 0u) ? SC_CUR_COLOR0 : SC_CUR_COLOR1;
+    lv_coord_t x = (lv_coord_t)(coords.x1 + s->cur_x[i]);
+    lv_coord_t y = (lv_coord_t)(coords.y2 - s->cur_y[i]);
+
+    draw_fill(ctx, &dsc, color, x, coords.y1, x, coords.y2);
+    draw_fill(ctx, &dsc, color, coords.x1, y, coords.x2, y);
+  }
 }
 
-/* 游标移动：只重画旧位置与新位置 */
+/* ---- LVGL 对象与样式 ---- */
+
+static void init_styles(void)
+{
+  lv_style_init(&s_style_panel);
+  lv_style_set_bg_color(&s_style_panel, GUI_PANEL);
+  lv_style_set_bg_opa(&s_style_panel, LV_OPA_COVER);
+  lv_style_set_border_color(&s_style_panel, GUI_FRAME);
+  lv_style_set_border_width(&s_style_panel, 1);
+  lv_style_set_border_post(&s_style_panel, 1);
+  lv_style_set_pad_all(&s_style_panel, 0);
+
+  lv_style_init(&s_style_header);
+  lv_style_set_bg_color(&s_style_header, GUI_ACCENT);
+  lv_style_set_bg_opa(&s_style_header, LV_OPA_COVER);
+  lv_style_set_text_color(&s_style_header, GUI_PANEL);
+  lv_style_set_pad_all(&s_style_header, 0);
+  lv_style_set_pad_left(&s_style_header, 3);
+
+  lv_style_init(&s_style_button);
+  lv_style_set_bg_color(&s_style_button, GUI_BG);
+  lv_style_set_bg_opa(&s_style_button, LV_OPA_COVER);
+  lv_style_set_border_color(&s_style_button, GUI_FRAME);
+  lv_style_set_border_width(&s_style_button, 1);
+  lv_style_set_text_color(&s_style_button, GUI_TEXT);
+  lv_style_set_pad_all(&s_style_button, 0);
+
+  lv_style_init(&s_style_button_focused);
+  lv_style_set_bg_color(&s_style_button_focused, GUI_ACCENT);
+  lv_style_set_text_color(&s_style_button_focused, GUI_PANEL);
+
+  lv_style_init(&s_style_text);
+  lv_style_set_text_color(&s_style_text, GUI_TEXT);
+  lv_style_set_pad_all(&s_style_text, 0);
+
+  lv_style_init(&s_style_cursor0);
+  lv_style_set_bg_color(&s_style_cursor0, GUI_ACCENT);
+  lv_style_set_bg_opa(&s_style_cursor0, LV_OPA_COVER);
+  lv_style_set_text_color(&s_style_cursor0, GUI_PANEL);
+  lv_style_set_pad_all(&s_style_cursor0, 0);
+
+  lv_style_init(&s_style_cursor1);
+  lv_style_set_bg_color(&s_style_cursor1, GUI_WARN);
+  lv_style_set_bg_opa(&s_style_cursor1, LV_OPA_COVER);
+  lv_style_set_text_color(&s_style_cursor1, GUI_PANEL);
+  lv_style_set_pad_all(&s_style_cursor1, 0);
+
+  lv_style_init(&s_style_zoom);
+  lv_style_set_bg_color(&s_style_zoom, GUI_PANEL);
+  lv_style_set_bg_opa(&s_style_zoom, LV_OPA_COVER);
+  lv_style_set_border_color(&s_style_zoom, GUI_FRAME);
+  lv_style_set_border_width(&s_style_zoom, 1);
+  lv_style_set_text_color(&s_style_zoom, GUI_TEXT);
+  lv_style_set_text_align(&s_style_zoom, LV_TEXT_ALIGN_CENTER);
+  lv_style_set_pad_all(&s_style_zoom, 0);
+}
+
+static lv_obj_t *panel_create(uint16_t y_up, uint16_t h, const char *title)
+{
+  lv_obj_t *panel = lv_obj_create(s_root);
+  lv_obj_t *label;
+
+  lv_obj_set_pos(panel, SC_PANEL_X, SC_UP_TO_LV(y_up, h));
+  lv_obj_set_size(panel, SC_PANEL_W, h);
+  lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_style(panel, &s_style_panel, 0);
+
+  label = lv_label_create(panel);
+  lv_obj_add_style(label, &s_style_header, 0);
+  lv_obj_set_pos(label, 1, 0);
+  lv_obj_set_size(label, SC_PANEL_W - 2u, SC_TITLE_H);
+  lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+  lv_label_set_text(label, title);
+  return panel;
+}
+
+static void button_create(lv_obj_t *parent, gui_focus_t focus,
+                          lv_coord_t x, lv_coord_t y, lv_coord_t w)
+{
+  lv_obj_t *box = lv_obj_create(parent);
+  lv_obj_t *label;
+
+  lv_obj_set_pos(box, x, y);
+  lv_obj_set_size(box, w, 16);
+  lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_style(box, &s_style_button, 0);
+  lv_obj_add_style(box, &s_style_button_focused, LV_STATE_FOCUSED);
+
+  label = lv_label_create(box);
+  lv_label_set_text(label, "");
+  lv_obj_center(label);
+
+  s_buttons[(uint8_t)focus].box = box;
+  s_buttons[(uint8_t)focus].label = label;
+}
+
+static void create_objects(void)
+{
+  lv_obj_t *panel;
+
+  s_root = lv_scr_act();
+  lv_obj_clear_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_style_bg_color(s_root, GUI_BG, 0);
+  lv_obj_set_style_bg_opa(s_root, LV_OPA_COVER, 0);
+  lv_obj_set_style_pad_all(s_root, 0, 0);
+  init_styles();
+
+  s_wave = lv_obj_create(s_root);
+  lv_obj_set_pos(s_wave, SC_WAVE_X, SC_UP_TO_LV(SC_WAVE_Y, SC_WAVE_H));
+  lv_obj_set_size(s_wave, SC_WAVE_W, SC_WAVE_H);
+  lv_obj_clear_flag(s_wave, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_style(s_wave, &s_style_panel, 0);
+  lv_obj_add_event_cb(s_wave, wave_draw_event, LV_EVENT_DRAW_MAIN, NULL);
+
+  /* 作为波形之后的同级对象绘制，透明叠加且不擦除波形 */
+  s_meas_label = lv_label_create(s_root);
+  lv_obj_add_style(s_meas_label, &s_style_text, 0);
+  lv_obj_set_pos(s_meas_label, SC_WAVE_X + 6u,
+                 SC_UP_TO_LV(SC_WAVE_Y, SC_WAVE_H) + 2u);
+  lv_obj_set_size(s_meas_label, SC_WAVE_W - 12u, 16);
+  lv_label_set_long_mode(s_meas_label, LV_LABEL_LONG_CLIP);
+  lv_label_set_text(s_meas_label, "A WAIT");
+
+  s_cursor_label[0] = lv_label_create(s_root);
+  lv_obj_add_style(s_cursor_label[0], &s_style_cursor0, 0);
+  s_cursor_label[1] = lv_label_create(s_root);
+  lv_obj_add_style(s_cursor_label[1], &s_style_cursor1, 0);
+  s_delta_label = lv_label_create(s_root);
+  lv_obj_add_style(s_delta_label, &s_style_text, 0);
+
+  s_zoom_label[0] = lv_label_create(s_root);
+  lv_obj_add_style(s_zoom_label[0], &s_style_zoom, 0);
+  s_zoom_label[1] = lv_label_create(s_root);
+  lv_obj_add_style(s_zoom_label[1], &s_style_zoom, 0);
+
+  {
+    uint8_t i;
+    for (i = 0u; i < 2u; i++)
+    {
+      uint16_t y_up = (i == 0u) ? SC_ROW1_Y : SC_ROW2_Y;
+      lv_coord_t y = SC_UP_TO_LV(y_up, 16u);
+      lv_obj_set_pos(s_cursor_label[i], SC_LABEL_X, y);
+      lv_obj_set_size(s_cursor_label[i], SC_LABEL_W, 16);
+      lv_label_set_long_mode(s_cursor_label[i], LV_LABEL_LONG_CLIP);
+      lv_obj_set_pos(s_zoom_label[i], SC_ZOOM_X, y);
+      lv_obj_set_size(s_zoom_label[i], SC_ZOOM_W, 16);
+      lv_label_set_long_mode(s_zoom_label[i], LV_LABEL_LONG_CLIP);
+    }
+  }
+  lv_obj_set_pos(s_delta_label, SC_LABEL_X, SC_UP_TO_LV(SC_DELTA_Y, 16u));
+  lv_obj_set_size(s_delta_label, SC_LABEL_W, 16);
+  lv_label_set_long_mode(s_delta_label, LV_LABEL_LONG_CLIP);
+
+  panel = panel_create(34u, 48u, "Generate");
+  button_create(panel, GUI_FOCUS_GEN_WAVE, 2, 16, 84);
+  button_create(panel, GUI_FOCUS_GEN_FREQ, 2, 32, 84);
+
+  panel = panel_create(95u, 48u, "Cursor");
+  button_create(panel, GUI_FOCUS_CUR_X1, 2, 16, 41);
+  button_create(panel, GUI_FOCUS_CUR_X2, 45, 16, 41);
+  button_create(panel, GUI_FOCUS_CUR_Y1, 2, 32, 41);
+  button_create(panel, GUI_FOCUS_CUR_Y2, 45, 32, 41);
+
+  panel = panel_create(156u, 32u, "Scale");
+  button_create(panel, GUI_FOCUS_SCALE_X, 2, 16, 41);
+  button_create(panel, GUI_FOCUS_SCALE_Y, 45, 16, 41);
+
+  panel = panel_create(201u, 32u, "Run Mode");
+  button_create(panel, GUI_FOCUS_RUNMODE, 2, 16, 84);
+}
+
+/* ---- 标签与功能面板更新 ---- */
+
+static void cursor_labels(void)
+{
+  const gui_state_t *s = GuiCtrl_State();
+  char t0[8], v0[8], t1[8], v1[8], dt[8], dv[8];
+  char buf[24];
+  uint32_t tx0 = time_at(s->cur_x[0]);
+  uint32_t tx1 = time_at(s->cur_x[1]);
+  uint32_t dx = (tx1 > tx0) ? (tx1 - tx0) : (tx0 - tx1);
+  int32_t vy0 = volt_at(s->cur_y[0]);
+  int32_t vy1 = volt_at(s->cur_y[1]);
+
+  fmt_time_us(tx0, t0, sizeof(t0));
+  fmt_volt_mv(vy0, v0, sizeof(v0));
+  fmt_time_us(tx1, t1, sizeof(t1));
+  fmt_volt_mv(vy1, v1, sizeof(v1));
+  snprintf(buf, sizeof(buf), "x1:%s y1:%s", t0, v0);
+  lv_label_set_text(s_cursor_label[0], buf);
+
+  snprintf(buf, sizeof(buf), "x2:%s y2:%s", t1, v1);
+  lv_label_set_text(s_cursor_label[1], buf);
+
+  fmt_time_us(dx, dt, sizeof(dt));
+  fmt_volt_mv(vy1 - vy0, dv, sizeof(dv));
+  snprintf(buf, sizeof(buf), "dx:%s dy:%s", dt, dv);
+  lv_label_set_text(s_delta_label, buf);
+}
+
+static void zoom_labels(void)
+{
+  char tbuf[8], vbuf[8];
+
+  fmt_time_us(GuiCtrl_TimeDivUs(), tbuf, sizeof(tbuf));
+  fmt_volt_mv((int32_t)GuiCtrl_VoltDivMv(), vbuf, sizeof(vbuf));
+  lv_label_set_text(s_zoom_label[0], tbuf);
+  lv_label_set_text(s_zoom_label[1], vbuf);
+}
+
+static void button_update(gui_focus_t focus, uint8_t on)
+{
+  char buf[12];
+  const char *text = "";
+
+  if ((uint8_t)focus >= SC_BUTTON_CNT)
+  {
+    return;
+  }
+
+  switch (focus)
+  {
+    case GUI_FOCUS_RUNMODE:   text = GuiCtrl_RunModeName(); break;
+    case GUI_FOCUS_SCALE_X:   text = "x"; break;
+    case GUI_FOCUS_SCALE_Y:   text = "y"; break;
+    case GUI_FOCUS_CUR_X1:    text = "x1"; break;
+    case GUI_FOCUS_CUR_X2:    text = "x2"; break;
+    case GUI_FOCUS_CUR_Y1:    text = "y1"; break;
+    case GUI_FOCUS_CUR_Y2:    text = "y2"; break;
+    case GUI_FOCUS_GEN_WAVE:  text = GuiCtrl_GenWaveName(); break;
+    case GUI_FOCUS_GEN_FREQ:
+      fmt_freq_hz(GuiCtrl_GenFreqHz(), buf, sizeof(buf));
+      text = buf;
+      break;
+    default:
+      return;
+  }
+
+  lv_label_set_text(s_buttons[(uint8_t)focus].label, text);
+  if (on != 0u)
+  {
+    lv_obj_add_state(s_buttons[(uint8_t)focus].box, LV_STATE_FOCUSED);
+  }
+  else
+  {
+    lv_obj_clear_state(s_buttons[(uint8_t)focus].box, LV_STATE_FOCUSED);
+  }
+}
+
+static void panels_draw_all(void)
+{
+  const gui_state_t *s = GuiCtrl_State();
+  uint8_t i;
+
+  for (i = 0u; i < SC_BUTTON_CNT; i++)
+  {
+    button_update((gui_focus_t)i, (uint8_t)(s->focus == (gui_focus_t)i));
+  }
+
+  s_drawn_focus = (uint8_t)s->focus;
+  s_drawn_mode = s->run_mode;
+  s_drawn_wave = s->gen_wave;
+  s_drawn_freq = s->gen_freq_idx;
+}
+
+static void panels_update(void)
+{
+  const gui_state_t *s = GuiCtrl_State();
+
+  if (s->focus != (gui_focus_t)s_drawn_focus)
+  {
+    button_update((gui_focus_t)s_drawn_focus, 0u);
+    button_update(s->focus, 1u);
+  }
+  else
+  {
+    if (s->run_mode != s_drawn_mode)
+    {
+      button_update(GUI_FOCUS_RUNMODE, (uint8_t)(s->focus == GUI_FOCUS_RUNMODE));
+    }
+    if (s->gen_wave != s_drawn_wave)
+    {
+      button_update(GUI_FOCUS_GEN_WAVE, (uint8_t)(s->focus == GUI_FOCUS_GEN_WAVE));
+    }
+    if (s->gen_freq_idx != s_drawn_freq)
+    {
+      button_update(GUI_FOCUS_GEN_FREQ, (uint8_t)(s->focus == GUI_FOCUS_GEN_FREQ));
+    }
+  }
+
+  s_drawn_focus = (uint8_t)s->focus;
+  s_drawn_mode = s->run_mode;
+  s_drawn_wave = s->gen_wave;
+  s_drawn_freq = s->gen_freq_idx;
+}
+
+static void invalidate_wave_area(lv_coord_t x1, lv_coord_t y1,
+                                 lv_coord_t x2, lv_coord_t y2)
+{
+  lv_area_t area;
+
+  if (s_wave == NULL)
+  {
+    return;
+  }
+  area.x1 = x1;
+  area.y1 = y1;
+  area.x2 = x2;
+  area.y2 = y2;
+  lv_obj_invalidate_area(s_wave, &area);
+}
+
 static void update_cursors_x(void)
 {
   const gui_state_t *s = GuiCtrl_State();
@@ -377,16 +650,11 @@ static void update_cursors_x(void)
   {
     if (s_drawn_x[i] != s->cur_x[i])
     {
-      uint8_t old = s_drawn_x[i];
-
+      invalidate_wave_area(s_drawn_x[i], 0, s_drawn_x[i], GUI_WAVE_H - 1u);
+      invalidate_wave_area(s->cur_x[i], 0, s->cur_x[i], GUI_WAVE_H - 1u);
       s_drawn_x[i] = s->cur_x[i];
-      wave_paint_column((uint16_t)(SC_WAVE_X + old));
-      wave_paint_column((uint16_t)(SC_WAVE_X + s_drawn_x[i]));
     }
   }
-
-  /* 局部擦除会覆盖波形，作废校验和让下一帧整幅重画 */
-  GuiScope_WaveInvalidate();
 }
 
 static void update_cursors_y(void)
@@ -398,200 +666,26 @@ static void update_cursors_y(void)
   {
     if (s_drawn_y[i] != s->cur_y[i])
     {
-      uint8_t old = s_drawn_y[i];
-
+      lv_coord_t old_y = (lv_coord_t)(GUI_WAVE_H - 1u - s_drawn_y[i]);
+      lv_coord_t new_y = (lv_coord_t)(GUI_WAVE_H - 1u - s->cur_y[i]);
+      invalidate_wave_area(0, old_y, GUI_WAVE_W - 1u, old_y);
+      invalidate_wave_area(0, new_y, GUI_WAVE_W - 1u, new_y);
       s_drawn_y[i] = s->cur_y[i];
-      wave_paint_row((uint16_t)(SC_WAVE_Y + old));
-      wave_paint_row((uint16_t)(SC_WAVE_Y + s_drawn_y[i]));
     }
   }
-
-  GuiScope_WaveInvalidate();
 }
 
-/* -------------------------------------------------------------------------- */
-/* 标签                                                                       */
-/* -------------------------------------------------------------------------- */
+/* ---- 对外接口：名称和调用时序保持原样 ---- */
 
-/* 左上：两条游标标签 + Δ 读数 */
-static void cursor_labels(void)
+void GuiScope_WaveInvalidate(void)
 {
-  const gui_state_t *s = GuiCtrl_State();
-  char t0[8], v0[8], t1[8], v1[8], dt[8], dv[8];
-  char buf[24];
-  uint32_t tx0, tx1, dx;
-  int32_t vy0, vy1;
-
-  tx0 = time_at(s->cur_x[0]);
-  tx1 = time_at(s->cur_x[1]);
-  vy0 = volt_at(s->cur_y[0]);
-  vy1 = volt_at(s->cur_y[1]);
-
-  fmt_time_us(tx0, t0, sizeof(t0));
-  fmt_volt_mv(vy0, v0, sizeof(v0));
-  fmt_time_us(tx1, t1, sizeof(t1));
-  fmt_volt_mv(vy1, v1, sizeof(v1));
-
-  snprintf(buf, sizeof(buf), "x1:%s y1:%s", t0, v0);
-  LCD_FillRectUp(SC_LABEL_X, SC_ROW1_Y, SC_LABEL_W, 16u, SC_CUR_COLOR0);
-  LCD_DrawStringUp(SC_LABEL_X, SC_ROW1_Y, buf, GUI_PANEL, SC_CUR_COLOR0);
-
-  snprintf(buf, sizeof(buf), "x2:%s y2:%s", t1, v1);
-  LCD_FillRectUp(SC_LABEL_X, SC_ROW2_Y, SC_LABEL_W, 16u, SC_CUR_COLOR1);
-  LCD_DrawStringUp(SC_LABEL_X, SC_ROW2_Y, buf, GUI_PANEL, SC_CUR_COLOR1);
-
-  dx = (tx1 > tx0) ? (tx1 - tx0) : (tx0 - tx1);
-  fmt_time_us(dx, dt, sizeof(dt));
-  fmt_volt_mv(vy1 - vy0, dv, sizeof(dv));
-  snprintf(buf, sizeof(buf), "dx:%s dy:%s", dt, dv);
-
-  /* 长度会变，先整行清底再写 */
-  LCD_FillRectUp(SC_LABEL_X, SC_DELTA_Y, SC_LABEL_W, 16u, GUI_BG);
-  LCD_DrawStringUp(SC_LABEL_X, SC_DELTA_Y, buf, GUI_TEXT, GUI_BG);
-}
-
-/* 右上：时间/格 与 电压/格 */
-static void zoom_labels(void)
-{
-  char tbuf[8], vbuf[8];
-
-  fmt_time_us(GuiCtrl_TimeDivUs(), tbuf, sizeof(tbuf));
-  fmt_volt_mv((int32_t)GuiCtrl_VoltDivMv(), vbuf, sizeof(vbuf));
-
-  LCD_FillRectUp(SC_ZOOM_X, SC_ROW1_Y, SC_ZOOM_W, 16u, GUI_PANEL);
-  text_center(SC_ZOOM_X, SC_ZOOM_W, SC_ROW1_Y, tbuf, GUI_TEXT, GUI_PANEL);
-  LCD_DrawRectUp(SC_ZOOM_X, SC_ROW1_Y, SC_ZOOM_W, 16u, GUI_FRAME);
-
-  LCD_FillRectUp(SC_ZOOM_X, SC_ROW2_Y, SC_ZOOM_W, 16u, GUI_PANEL);
-  text_center(SC_ZOOM_X, SC_ZOOM_W, SC_ROW2_Y, vbuf, GUI_TEXT, GUI_PANEL);
-  LCD_DrawRectUp(SC_ZOOM_X, SC_ROW2_Y, SC_ZOOM_W, 16u, GUI_FRAME);
-}
-
-/* -------------------------------------------------------------------------- */
-/* 右侧面板：外框只在整页重绘时画，按键只重画变化的按钮                        */
-/* -------------------------------------------------------------------------- */
-
-/* 已画到屏幕上的按钮状态，用于增量刷新 */
-static uint8_t s_drawn_focus = 0xFFu;
-static uint8_t s_drawn_mode  = 0xFFu;
-static uint8_t s_drawn_wave  = 0xFFu;
-static uint8_t s_drawn_freq  = 0xFFu;
-
-/* 四个面板的外框与标题栏 */
-static void panels_draw_frame(void)
-{
-  panel_frame(SC_PANEL_X, 34u, SC_PANEL_W, 48u, "Generate");
-  panel_frame(SC_PANEL_X, 95u, SC_PANEL_W, 48u, "Cursor");
-  panel_frame(SC_PANEL_X, 156u, SC_PANEL_W, 32u, "Scale");
-  panel_frame(SC_PANEL_X, 201u, SC_PANEL_W, 32u, "Run Mode");
-}
-
-/* 画某个焦点对应的按钮；on 非 0 表示高亮 */
-static void draw_focus_button(gui_focus_t f, uint8_t on)
-{
-  switch (f)
+  s_wave_valid = 0u;
+  (void)wave_rebuild();
+  if (s_wave != NULL)
   {
-    case GUI_FOCUS_RUNMODE:
-      panel_button(230u, 201u, 84u, GuiCtrl_RunModeName(), on);
-      break;
-    case GUI_FOCUS_SCALE_X:
-      panel_button(230u, 156u, 41u, "x", on);
-      break;
-    case GUI_FOCUS_SCALE_Y:
-      panel_button(273u, 156u, 41u, "y", on);
-      break;
-    case GUI_FOCUS_CUR_X1:
-      panel_button(230u, 111u, 41u, "x1", on);
-      break;
-    case GUI_FOCUS_CUR_X2:
-      panel_button(273u, 111u, 41u, "x2", on);
-      break;
-    case GUI_FOCUS_CUR_Y1:
-      panel_button(230u, 95u, 41u, "y1", on);
-      break;
-    case GUI_FOCUS_CUR_Y2:
-      panel_button(273u, 95u, 41u, "y2", on);
-      break;
-    case GUI_FOCUS_GEN_WAVE:
-      panel_button(230u, 50u, 84u, GuiCtrl_GenWaveName(), on);
-      break;
-    case GUI_FOCUS_GEN_FREQ:
-    {
-      char buf[12];
-
-      fmt_freq_hz(GuiCtrl_GenFreqHz(), buf, sizeof(buf));
-      panel_button(230u, 34u, 84u, buf, on);
-      break;
-    }
-    default:
-      break;
+    lv_obj_invalidate(s_wave);
   }
 }
-
-/* 整页重绘：外框 + 全部按钮 */
-static void panels_draw_all(void)
-{
-  const gui_state_t *s = GuiCtrl_State();
-
-  panels_draw_frame();
-
-  draw_focus_button(GUI_FOCUS_RUNMODE, (uint8_t)(s->focus == GUI_FOCUS_RUNMODE));
-  draw_focus_button(GUI_FOCUS_GEN_WAVE, (uint8_t)(s->focus == GUI_FOCUS_GEN_WAVE));
-  draw_focus_button(GUI_FOCUS_GEN_FREQ, (uint8_t)(s->focus == GUI_FOCUS_GEN_FREQ));
-  draw_focus_button(GUI_FOCUS_CUR_X1, (uint8_t)(s->focus == GUI_FOCUS_CUR_X1));
-  draw_focus_button(GUI_FOCUS_CUR_X2, (uint8_t)(s->focus == GUI_FOCUS_CUR_X2));
-  draw_focus_button(GUI_FOCUS_CUR_Y1, (uint8_t)(s->focus == GUI_FOCUS_CUR_Y1));
-  draw_focus_button(GUI_FOCUS_CUR_Y2, (uint8_t)(s->focus == GUI_FOCUS_CUR_Y2));
-  draw_focus_button(GUI_FOCUS_SCALE_X, (uint8_t)(s->focus == GUI_FOCUS_SCALE_X));
-  draw_focus_button(GUI_FOCUS_SCALE_Y, (uint8_t)(s->focus == GUI_FOCUS_SCALE_Y));
-
-  s_drawn_focus = (uint8_t)s->focus;
-  s_drawn_mode = s->run_mode;
-  s_drawn_wave = s->gen_wave;
-  s_drawn_freq = s->gen_freq_idx;
-}
-
-/* 按键后只重画外观真正变化的按钮（最多 2 个） */
-static void panels_update(void)
-{
-  const gui_state_t *s = GuiCtrl_State();
-  uint8_t focus_changed = (uint8_t)(s->focus != (gui_focus_t)s_drawn_focus);
-
-  if (focus_changed != 0u)
-  {
-    /* 旧焦点取消高亮，新焦点高亮 */
-    draw_focus_button((gui_focus_t)s_drawn_focus, 0u);
-    draw_focus_button(s->focus, 1u);
-  }
-  else
-  {
-    /* 焦点不变，只重画内容变化的那个按钮（保持它的高亮） */
-    if (s->run_mode != s_drawn_mode)
-    {
-      draw_focus_button(GUI_FOCUS_RUNMODE,
-                        (uint8_t)(s->focus == GUI_FOCUS_RUNMODE));
-    }
-    if (s->gen_wave != s_drawn_wave)
-    {
-      draw_focus_button(GUI_FOCUS_GEN_WAVE,
-                        (uint8_t)(s->focus == GUI_FOCUS_GEN_WAVE));
-    }
-    if (s->gen_freq_idx != s_drawn_freq)
-    {
-      draw_focus_button(GUI_FOCUS_GEN_FREQ,
-                        (uint8_t)(s->focus == GUI_FOCUS_GEN_FREQ));
-    }
-  }
-
-  s_drawn_focus = (uint8_t)s->focus;
-  s_drawn_mode = s->run_mode;
-  s_drawn_wave = s->gen_wave;
-  s_drawn_freq = s->gen_freq_idx;
-}
-
-/* -------------------------------------------------------------------------- */
-/* 对外接口                                                                   */
-/* -------------------------------------------------------------------------- */
 
 void GuiScope_Update(uint32_t damage)
 {
@@ -619,281 +713,42 @@ void GuiScope_Update(uint32_t damage)
 
 void GuiScope_Repaint(void)
 {
-  LCD_FillRectUp(0u, 0u, LCD_WIDTH, LCD_HEIGHT, GUI_BG);
+  const gui_state_t *s;
 
-  wave_canvas();
+  if (s_root == NULL)
+  {
+    create_objects();
+  }
+
+  s = GuiCtrl_State();
+  s_drawn_x[0] = s->cur_x[0];
+  s_drawn_x[1] = s->cur_x[1];
+  s_drawn_y[0] = s->cur_y[0];
+  s_drawn_y[1] = s->cur_y[1];
+
   GuiScope_WaveInvalidate();
   cursor_labels();
   zoom_labels();
-  panels_draw_frame();
   panels_draw_all();
+  scope_measure_text();
+  lv_label_set_text(s_meas_label, s_meas);
 
-  /* 底栏两个读数标签 */
   Ps_Repaint();
   Dmm_Repaint();
+  lv_obj_invalidate(s_root);
 }
-
-/* -------------------------------------------------------------------------- */
-/* 实时波形                                                                   */
-/* -------------------------------------------------------------------------- */
-
-#define SC_TRACE_COLOR   GUI_OK
-
-/* 本帧数据与逐行校验和：内容相同就不重发 SPI */
-static scope_frame_t s_frame;
-static uint16_t s_row_sum[GUI_WAVE_H];
-static uint8_t  s_row_valid[GUI_WAVE_H];
-
-void GuiScope_WaveInvalidate(void)
-{
-  memset(s_row_valid, 0, sizeof(s_row_valid));
-}
-
-/* ADC 码值 -> 画布相对行（0 底边，144 顶边），中心行 = 72
- * 前端标定：输入 mV = 2 × Vadc - 2500，Vadc = code × VDDA / 4095 */
-static int16_t code_to_row(uint16_t code)
-{
-  int32_t vdda = (int32_t)ScopeAcq_VddaMv();
-  int32_t volt = (int32_t)GuiCtrl_VoltDivMv();
-  int32_t mv;
-  int32_t row;
-
-  if (volt < 1)
-  {
-    volt = 1;
-  }
-
-  mv = (2 * (int32_t)code * vdda) / 4095 - 2500;
-  row = (int32_t)(GUI_WAVE_H / 2u) + (mv * (int32_t)(GUI_WAVE_H / 6u)) / volt;
-
-  if (row < 0)
-  {
-    row = 0;
-  }
-  if (row > (int32_t)(GUI_WAVE_H - 1u))
-  {
-    row = (int32_t)(GUI_WAVE_H - 1u);
-  }
-  return (int16_t)row;
-}
-
-/* 画布底色：边框、格线、中心十字 */
-static uint16_t wave_cell_color(uint16_t x, uint16_t rel)
-{
-  if ((rel == 0u) || (rel == (GUI_WAVE_H - 1u)) ||
-      (x == 0u) || (x == (GUI_WAVE_W - 1u)))
-  {
-    return GUI_FRAME;
-  }
-  if ((rel == (GUI_WAVE_H / 2u)) || (x == (GUI_WAVE_W / 2u)))
-  {
-    return GUI_TEXT_DIM;
-  }
-  if (((rel % SC_GRID_STEP) == 0u) || ((x % SC_GRID_STEP) == 0u))
-  {
-    return GUI_FRAME;
-  }
-  return GUI_PANEL;
-}
-
-/* ---- 画布内读数（Vpp + 触发状态）：直接叠进行缓冲，背景透明 ---- */
-#define SC_MEAS_TX   6u                                  /* 相对画布左边界 */
-#define SC_MEAS_TY   (SC_WAVE_Y + GUI_WAVE_H - 18u)      /* 文字底边（Up 坐标） */
-
-static char    s_meas[20];
-static uint8_t s_meas_len;
-
-/* 按当前帧生成读数文字；不再单独往屏幕写，避免擦掉波形顶部 */
-static void scope_measure_text(void)
-{
-  char vb[10];
-  char buf[16];
-  int32_t vpp_mv;
-
-  if (s_frame.valid == 0u)
-  {
-    (void)snprintf(buf, sizeof(buf), "WAIT");
-  }
-  else
-  {
-    /* 前端增益 0.5：输入 mV = 2 × (code × VDDA / 4095) */
-    vpp_mv = (2 * (int32_t)s_frame.vpp_code * (int32_t)ScopeAcq_VddaMv()) / 4095;
-    fmt_volt_mv(vpp_mv, vb, sizeof(vb));
-    (void)snprintf(buf, sizeof(buf), "Vpp:%s", vb);
-  }
-
-  /* T = 本帧按 PA3 触发沿对齐，A = Auto 强制采集（相位随机，会左右跳） */
-  (void)snprintf(s_meas, sizeof(s_meas), "%c %s",
-                 ((s_frame.valid != 0u) && (s_frame.triggered != 0u)) ? 'T' : 'A',
-                 buf);
-  s_meas_len = (uint8_t)strlen(s_meas);
-}
-
-/*
- * 只画字形像素、背景保持原样：读数不再需要清底，
- * 波形（尤其方波顶部）也不会被整条色带擦掉。
- */
-static void wave_overlay_text(uint16_t *line, uint16_t rel)
-{
-  uint16_t up_y = (uint16_t)(SC_WAVE_Y + rel);
-  uint16_t i;
-  uint8_t row;
-
-  if ((s_meas_len == 0u) || (up_y < SC_MEAS_TY) ||
-      (up_y > (uint16_t)(SC_MEAS_TY + LCD_FONT_HEIGHT - 1u)))
-  {
-    return;
-  }
-
-  row = (uint8_t)((uint16_t)(SC_MEAS_TY + LCD_FONT_HEIGHT - 1u) - up_y);
-
-  for (i = 0u; i < s_meas_len; i++)
-  {
-    uint8_t ch = (uint8_t)s_meas[i];
-    uint8_t bits;
-    uint8_t col;
-    uint16_t base = (uint16_t)(SC_MEAS_TX + i * 8u);
-
-    if ((ch < LCD_FONT_FIRST) || (ch > LCD_FONT_LAST))
-    {
-      continue;
-    }
-
-    bits = lcd_font8x16[ch - LCD_FONT_FIRST][row];
-    for (col = 0u; col < 8u; col++)
-    {
-      if (((bits & (uint8_t)(0x80u >> col)) != 0u) &&
-          ((uint16_t)(base + col) < GUI_WAVE_W))
-      {
-        line[base + col] = GUI_TEXT;
-      }
-    }
-  }
-}
-
-/* 上一帧 row_lo/row_hi 的校验和：检测波形是否整体变了（包括水平移位） */
-static uint16_t s_last_row_chk;
 
 void GuiScope_DrawWave(void)
 {
-  const gui_state_t *s = GuiCtrl_State();
-  static int16_t row_lo[SCOPE_COL_NUM];
-  static int16_t row_hi[SCOPE_COL_NUM];
-  uint16_t *line = LCD_GetLineBuffer();
-  uint8_t have = ScopeAcq_GetFrame(&s_frame);
-  uint16_t x;
-  uint16_t rel;
-  uint16_t sum;
-  uint16_t row_chk;
+  uint8_t changed;
 
-  scope_measure_text();   /* 本帧读数文字，稍后直接叠进行缓冲 */
+  (void)ScopeAcq_GetFrame(&s_frame);
+  changed = wave_rebuild();
+  scope_measure_text();
+  lv_label_set_text(s_meas_label, s_meas);
 
-  if (have != 0u)
+  if ((changed != 0u) && (s_wave != NULL))
   {
-    for (x = 0u; x < GUI_WAVE_W; x++)
-    {
-      int16_t lo = code_to_row(s_frame.ymin[x]);
-      int16_t hi = code_to_row(s_frame.ymax[x]);
-
-      if (lo > hi)
-      {
-        int16_t t = lo;
-        lo = hi;
-        hi = t;
-      }
-      row_lo[x] = lo;
-      row_hi[x] = hi;
-    }
-
-    /*
-     * 相邻列补竖线：把本列延伸到上一列最近的端点。
-     * 否则斜率较大时列与列之间会出现缺口（尤其方波边沿）。
-     */
-    for (x = 1u; x < GUI_WAVE_W; x++)
-    {
-      if (row_lo[x] > row_hi[x - 1u])
-      {
-        row_lo[x] = row_hi[x - 1u];
-      }
-      if (row_hi[x] < row_lo[x - 1u])
-      {
-        row_hi[x] = row_lo[x - 1u];
-      }
-    }
-
-    /*
-     * 帧级校验：对 row_lo/row_hi 做 XOR 加和。
-     * 只要波形整体有任何变化（包括水平移位、频率变化、幅度变化），
-     * row_lo/row_hi 的值就会变，校验和就会变。
-     *
-     * 为什么不能用行级颜色累加做校验？
-     *   对称波形（正弦、方波、三角）水平移位 1 列后，每行 trace/panel
-     *   的数量不变，简单累加得到的 sum 也不变 → 去重误判为"没变化"，
-     *   跳过推送 → 旧像素残留。
-     */
-    row_chk = 0u;
-    for (x = 0u; x < GUI_WAVE_W; x++)
-    {
-      row_chk = (uint16_t)(row_chk ^
-                           (uint16_t)(row_lo[x] + row_hi[x]));
-    }
-    if (row_chk != s_last_row_chk)
-    {
-      s_last_row_chk = row_chk;
-      /* 波形整体变了：强制所有行重画，把上一帧残留的旧像素清掉 */
-      memset(s_row_valid, 0, sizeof(s_row_valid));
-    }
-  }
-
-  for (rel = 0u; rel < GUI_WAVE_H; rel++)
-  {
-    sum = 0u;
-
-    for (x = 0u; x < GUI_WAVE_W; x++)
-    {
-      uint16_t c = wave_cell_color(x, rel);
-
-      if ((have != 0u) && (rel >= (uint16_t)row_lo[x]) && (rel <= (uint16_t)row_hi[x]))
-      {
-        c = SC_TRACE_COLOR;
-      }
-
-      /* 水平游标整行覆盖，竖直游标整列覆盖 */
-      if (rel == s->cur_y[0])
-      {
-        c = SC_CUR_COLOR0;
-      }
-      else if (rel == s->cur_y[1])
-      {
-        c = SC_CUR_COLOR1;
-      }
-      else if (x == s->cur_x[0])
-      {
-        c = SC_CUR_COLOR0;
-      }
-      else if (x == s->cur_x[1])
-      {
-        c = SC_CUR_COLOR1;
-      }
-
-      line[x] = c;
-    }
-
-    wave_overlay_text(line, rel);
-
-    for (x = 0u; x < GUI_WAVE_W; x++)
-    {
-      sum = (uint16_t)(sum + line[x]);
-    }
-
-    if ((s_row_valid[rel] == 0u) || (s_row_sum[rel] != sum))
-    {
-      s_row_sum[rel] = sum;
-      s_row_valid[rel] = 1u;
-      LCD_PushLine(SC_WAVE_X,
-                   (uint16_t)(LCD_HEIGHT - 1u - (SC_WAVE_Y + rel)),
-                   GUI_WAVE_W);
-    }
+    lv_obj_invalidate(s_wave);
   }
 }
-

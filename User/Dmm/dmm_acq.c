@@ -75,6 +75,7 @@
 #define DMM_OHM_OL_UV           200000   /* 距激励电压 200mV 以内判为开路 */
 #define DMM_OHM_DIVIDER_R      1000000   /* 电压分压网络总阻值，欧姆档并联在被测电阻上 */
 #define DMM_OHM_DIVIDER_MAX     990000   /* 接近分压网络阻值即认为开路 */
+#define DMM_OHM_1M_MAX         1000000   /* 1M 档满量程，还原后的 Rx 超过此值判为超量程 */
 
 #define DMM_EVT_JEOC   (1u << 0)
 
@@ -261,8 +262,17 @@ static int32_t dmm_convert(uint32_t raw, dmm_range_t range, int32_t vdda_mv)
       return (rm <= 0) ? 0 : DMM_OHM_OVERFLOW;
     }
 
-    return (int32_t)((rm * (int64_t)DMM_OHM_DIVIDER_R) /
-                     ((int64_t)DMM_OHM_DIVIDER_R - rm));
+    int32_t rx = (int32_t)((rm * (int64_t)DMM_OHM_DIVIDER_R) /
+                           ((int64_t)DMM_OHM_DIVIDER_R - rm));
+
+    /* 开路悬空时 ADC 漏电会让 rm 停留在 1M 以下，仅检查 rm 会显示十几 MR 噪声。
+       对 1M 档直接检查还原后的 Rx，避免把超量程噪声当作有效读数。 */
+    if ((range == DMM_RANGE_1M) && (rx > DMM_OHM_1M_MAX))
+    {
+      return DMM_OHM_OVERFLOW;
+    }
+
+    return rx;
   }
 }
 

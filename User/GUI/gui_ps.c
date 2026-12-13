@@ -1,29 +1,14 @@
-/*
- * 稳压电源（Boost，实测 3.24V~17.40V 可调）输出电压显示
- * 顶栏右侧显示 "Pwr: xx.xxxV"
- *
- * 采样链路：输出轨 → R66(100k)+R67(20k) → R69(10k) 到 GND，分压比 1/13
- *          → TLV9062 跟随器 → PB0 (ADC1_IN8)
- * 换算：与 VREFINT 同组采样，用比值法 Vout = raw_ps/raw_ref × VREFINT × 13，
- *       由 dmm_acq.c 完成后经邮箱送到这里，因此不受 3.3V 轨波动影响。
- */
+/* 稳压电源输出电压显示，采样和换算仍由 dmm_acq.c 完成 */
 #include <stdio.h>
 
-#include "lcd.h"
 #include "GUI/gui_common.h"
 #include "GUI/gui_ps.h"
 
-/* 底栏左侧（与 DMM 标签同一行，y 4..28） */
-#define PS_PANEL_X       4u
-#define PS_PANEL_Y       4u
-#define PS_PANEL_W     112u
-#define PS_PANEL_H      24u
-
-#define PS_PREFIX_X     10u
-#define PS_TEXT_Y        8u    /* 字符格底边，占 8~23 */
-
-#define PS_VALUE_X      46u
-#define PS_VALUE_W      66u
+static lv_obj_t *s_box;
+static lv_obj_t *s_value_label;
+static lv_style_t s_panel_style;
+static lv_style_t s_text_style;
+static lv_style_t s_dim_style;
 
 static int32_t s_last_mv;
 static uint8_t s_last_valid = 0xFFu;
@@ -35,7 +20,6 @@ static void ps_format(char *buf, size_t len, int32_t mv, uint8_t valid)
     (void)snprintf(buf, len, "--.---V");
     return;
   }
-
   if (mv < 0)
   {
     mv = 0;
@@ -45,13 +29,48 @@ static void ps_format(char *buf, size_t len, int32_t mv, uint8_t valid)
                  (long)(mv / 1000), (long)(mv % 1000));
 }
 
+static void ps_create(void)
+{
+  lv_obj_t *label;
+
+  lv_style_init(&s_panel_style);
+  lv_style_set_bg_color(&s_panel_style, GUI_PANEL);
+  lv_style_set_bg_opa(&s_panel_style, LV_OPA_COVER);
+  lv_style_set_border_width(&s_panel_style, 0);
+  lv_style_set_pad_all(&s_panel_style, 0);
+
+  lv_style_init(&s_text_style);
+  lv_style_set_text_color(&s_text_style, GUI_TEXT);
+  lv_style_init(&s_dim_style);
+  lv_style_set_text_color(&s_dim_style, GUI_TEXT_DIM);
+
+  /* 原 Up 布局 (4,4,112,24) 转为 LVGL 顶左坐标 (4,212) */
+  s_box = lv_obj_create(lv_scr_act());
+  lv_obj_set_pos(s_box, 4, 212);
+  lv_obj_set_size(s_box, 112, 24);
+  lv_obj_clear_flag(s_box, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_style(s_box, &s_panel_style, 0);
+
+  label = lv_label_create(s_box);
+  lv_obj_add_style(label, &s_dim_style, 0);
+  lv_obj_set_pos(label, 6, 4);
+  lv_label_set_text(label, "Pwr:");
+
+  s_value_label = lv_label_create(s_box);
+  lv_obj_add_style(s_value_label, &s_text_style, 0);
+  lv_obj_set_pos(s_value_label, 42, 4);
+  lv_obj_set_size(s_value_label, 66, 16);
+  lv_label_set_long_mode(s_value_label, LV_LABEL_LONG_CLIP);
+}
+
 void Ps_Repaint(void)
 {
-  LCD_FillRectUp(PS_PANEL_X, PS_PANEL_Y, PS_PANEL_W, PS_PANEL_H, GUI_PANEL);
-  LCD_DrawStringUp(PS_PREFIX_X, PS_TEXT_Y, "Pwr:", GUI_TEXT_DIM, GUI_PANEL);
-  LCD_FillRectUp(PS_VALUE_X, PS_PANEL_Y, PS_VALUE_W, PS_PANEL_H, GUI_PANEL);
-  LCD_DrawStringUp(PS_VALUE_X, PS_TEXT_Y, "--.---V", GUI_TEXT, GUI_PANEL);
+  if (s_box == NULL)
+  {
+    ps_create();
+  }
 
+  lv_label_set_text(s_value_label, "--.---V");
   s_last_valid = 0xFFu;
 }
 
@@ -59,16 +78,17 @@ void Ps_Update(int32_t mv, uint8_t valid)
 {
   char buf[16];
 
+  if (s_box == NULL)
+  {
+    Ps_Repaint();
+  }
   if ((valid == s_last_valid) && (mv == s_last_mv))
   {
     return;
   }
 
   ps_format(buf, sizeof(buf), mv, valid);
-
-  LCD_FillRectUp(PS_VALUE_X, PS_PANEL_Y, PS_VALUE_W, PS_PANEL_H, GUI_PANEL);
-  LCD_DrawStringUp(PS_VALUE_X, PS_TEXT_Y, buf, GUI_TEXT, GUI_PANEL);
-
+  lv_label_set_text(s_value_label, buf);
   s_last_mv = mv;
   s_last_valid = valid;
 }

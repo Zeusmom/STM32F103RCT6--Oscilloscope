@@ -168,6 +168,38 @@ void LCD_PushLine(uint16_t x, uint16_t y, uint16_t w)
   lcd_cs(0u);
 }
 
+void LCD_PushPixels(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                    const uint16_t *colors)
+{
+  uint16_t row;
+  uint16_t col;
+
+  if ((colors == NULL) || (w == 0u) || (h == 0u) || (w > LCD_LINE_MAX) ||
+      (x >= LCD_WIDTH) || (y >= LCD_HEIGHT) ||
+      ((uint32_t)x + w > LCD_WIDTH) || ((uint32_t)y + h > LCD_HEIGHT))
+  {
+    return;
+  }
+
+  lcd_set_window(x, y, w, h);
+  lcd_dc(1u);
+  lcd_cs(1u);
+
+  for (row = 0u; row < h; row++)
+  {
+    for (col = 0u; col < w; col++)
+    {
+      /* LVGL 提供肉眼预期颜色，反显面板需逐像素取反后再按高字节发送 */
+      uint16_t c = (uint16_t)~colors[(uint32_t)row * w + col];
+      s_wire[2u * col] = (uint8_t)(c >> 8);
+      s_wire[2u * col + 1u] = (uint8_t)c;
+    }
+    lcd_dma_xfer(s_wire, (uint16_t)(w * 2u));
+  }
+
+  lcd_cs(0u);
+}
+
 void LCD_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color)
 {
   uint16_t i;

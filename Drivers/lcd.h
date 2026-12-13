@@ -71,6 +71,10 @@ void LCD_DrawString(uint16_t x, uint16_t y, const char *str, uint16_t fg, uint16
 uint16_t *LCD_GetLineBuffer(void);
 void LCD_PushLine(uint16_t x, uint16_t y, uint16_t w);
 
+/* LVGL 刷新接口：推送左上角原点、未反显的 RGB565 矩形像素块 */
+void LCD_PushPixels(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                    const uint16_t *colors);
+
 /* ==========================================================================
  * 数学坐标接口（第一象限：原点在左下角，x 向右，y 向上）
  *   - 下面的 Up 函数全部用这套坐标，y 传的是“形状底边所在高度”
